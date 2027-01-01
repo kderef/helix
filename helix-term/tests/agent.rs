@@ -429,6 +429,16 @@ async fn completion() -> anyhow::Result<()> {
         .await;
     assert!(!test.log().contains("/mode"));
 
+    // the commands of the agent are completed anywhere, but paths stay as they are
+    test.complete("first /comp").await;
+    test.keys("<ret>").await;
+    assert_eq!(test.message(), "first /compact \n");
+    test.complete("<C-j>/").await;
+    test.keys("cmp").await;
+    test.wait("end of completions", |test| !test.has_completion())
+        .await;
+    test.keys("<esc>%c").await;
+
     // it's completed again after something wrong was deleted
     test.complete("see @agent/transcript").await;
     test.keys("xx").await;

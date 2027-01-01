@@ -24,7 +24,7 @@ Typing `@` completes the files and directories of the project, by any part of th
 
 The agent reads files from the disk, so save them first. There is a message if there are buffers with unsaved changes. Mentioned lines and mentioned files with unsaved changes are sent like they are in the buffer.
 
-Typing `/` at the start completes the commands of the agent, such as `/compact`, and the ones for its settings. `/clear` starts a new conversation, and `/resume` opens an [earlier one](#threads).
+Typing `/` at the start completes the commands of the agent, such as `/compact`, and the ones for its settings. Elsewhere in a message, only the commands of the agent are completed. They are a part of the text there, and it's up to the agent what it does with them. `/clear` starts a new conversation, and `/resume` opens an [earlier one](#threads).
 
 `Enter` accepts the completion at the top, or the one picked with `Tab`. If the command is already complete, it sends the message.
 
