@@ -39,6 +39,13 @@ struct Test {
 impl Test {
     /// Opens a file with the lines `one`, `two` and `three`.
     fn new(configure: impl FnOnce(&mut helix_term::config::Config)) -> anyhow::Result<Self> {
+        // what is remembered must not end up with what the user has
+        static DATA: std::sync::Once = std::sync::Once::new();
+        DATA.call_once(|| {
+            let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("agent-data");
+            let _ = std::fs::remove_dir_all(&data);
+            std::env::set_var("XDG_DATA_HOME", data);
+        });
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("file");
         std::fs::write(&file, "one\ntwo\nthree\n")?;
@@ -52,6 +59,8 @@ impl Test {
         config.editor.agent.command.insert(0, "sh".into());
         // the tests wait for this after all keys
         config.editor.idle_timeout = Duration::from_millis(20);
+        // all tests have the same working directory
+        config.editor.agent.restore = false;
         configure(&mut config);
 
         let (keys, input) = tokio::sync::mpsc::unbounded_channel();
@@ -472,16 +481,14 @@ async fn threads() -> anyhow::Result<()> {
     test.keys("<ret>").await;
     assert!(test.is_writing());
 
-    // it has to be complete before it goes on
+    // it has to be complete before the message is sent
     test.keys("more<ret>").await;
     assert_eq!(test.message(), "more\n");
-    test.wait_for("> @tests/agent.rs is slow\n\nI see\n\n- Work")
+    test.wait_for("> @tests/agent.rs is slow\n\nI see\n\n- Work\n\n> more\n\nHello there\n\nBye")
         .await;
+    assert_eq!(test.message(), "\n");
     test.wait_for_state("Fix the parser | / for").await;
     test.wait_for_settings("Free").await;
-    test.keys("<ret>").await;
-    test.wait_for("- Work\n\n> more\n\nHello there\n\nBye")
-        .await;
     assert!(test
         .log()
         .contains(r#""text":"more","type":"text"}],"sessionId":"new""#));
@@ -559,6 +566,74 @@ async fn switching() -> anyhow::Result<()> {
     test.keys("<space>isclaude<ret>").await;
     assert!(test.status().contains("still working"));
     test.wait_for("… Work").await;
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restoring() -> anyhow::Result<()> {
+    let start = |default: &'static str| {
+        Test::new(move |config| {
+            let agent = &mut config.editor.agent;
+            agent.restore = true;
+            let command = agent.command.clone();
+            for name in ["one", "two"] {
+                let mut command = command.clone();
+                command.push(name.into());
+                if name == default {
+                    agent.command = command.clone();
+                }
+                let config = NamedAgentConfig {
+                    command,
+                    ..Default::default()
+                };
+                agent.agents.insert(name.into(), config);
+            }
+        })
+    };
+    const LOADED: &str = "> @tests/agent.rs is slow\n\nI see\n\n- Work";
+
+    let mut test = start("one")?;
+    test.keys("<space>iihi<ret>").await;
+    test.wait_for("> hi\n\nHello there\n\nBye").await;
+    test.keys("/agent two<ret>").await;
+    test.wait_for_settings("Ask first").await;
+    assert!(!test.log().contains("session/load"));
+    test.keys("hey<ret>").await;
+    test.wait_for("> hey\n\nHello there\n\nBye").await;
+
+    // another Helix leaves the thread alone while it's open
+    let mut other = start("one")?;
+    other.keys("<space>ii").await;
+    assert!(other.status().contains("open in another Helix"));
+    other.wait_for_settings("Ask first").await;
+    assert!(!other.log().contains("session/load"));
+    other.quit().await?;
+    test.quit().await?;
+
+    // both agents go on with their threads, starting with the last one
+    let mut test = start("one")?;
+    test.keys("<space>ii").await;
+    test.wait_for(LOADED).await;
+    test.keys("<esc><space>is").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("one<ret>").await;
+    test.wait_for(LOADED).await;
+    assert_eq!(test.log().matches("session/load").count(), 2);
+    // until there is a new one
+    test.keys("<esc><space>in").await;
+    test.wait_for_settings("Ask first").await;
+    assert_eq!(transcript(&test.app).unwrap().text(), "\n");
+    test.quit().await?;
+    let mut test = start("one")?;
+    test.keys("<space>ii").await;
+    test.wait_for_settings("Ask first").await;
+    assert!(!test.log().contains("session/load"));
+    test.quit().await?;
+
+    // a change of the configuration comes first
+    let mut test = start("two")?;
+    test.keys("<space>ii").await;
+    test.wait_for(LOADED).await;
     test.quit().await
 }
 

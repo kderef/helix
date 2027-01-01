@@ -8,6 +8,7 @@
 
 mod client;
 pub(crate) mod completion;
+mod last;
 mod message;
 mod permission;
 mod protocol;
@@ -15,7 +16,7 @@ mod threads;
 mod transcript;
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     time::SystemTime,
 };
@@ -42,6 +43,7 @@ use crate::{
 
 use client::{Client, Message};
 use completion::Files;
+use last::{LastThread, ThreadLock};
 use permission::Permission;
 use protocol::{
     Command, ConfigChoice, ConfigOption, NewSession, PermissionRequest, SessionUpdate, Update,
@@ -116,9 +118,13 @@ pub fn hide(editor: &mut Editor) {
 /// Ends the agent and closes the pane.
 pub fn end(compositor: &mut Compositor, editor: &mut Editor) {
     if let Some(editor_view) = compositor.find::<EditorView>() {
-        let selected = editor_view.agent.selected.take();
+        let name = editor_view.agent.selected(editor);
+        let mut used = std::mem::take(&mut editor_view.agent.used);
+        used.insert(name.clone());
         editor_view.agent = Agent {
-            selected,
+            selected: Some(name),
+            used,
+            is_restored: true,
             ..Agent::default()
         };
     }
@@ -134,7 +140,16 @@ pub fn new_session(compositor: &mut Compositor, editor: &mut Editor) {
         editor.set_error("The agent is still working, stop it first");
         return;
     }
-    editor_view.agent.reset(editor);
+    let agent = &mut editor_view.agent;
+    agent.restore_agent(editor);
+    agent.reset(editor);
+    let name = agent.selected(editor);
+    if editor.config().agent.restore {
+        last::update(&helix_stdx::env::current_working_dir(), |last| {
+            last.threads.remove(&name);
+        });
+    }
+    agent.used.insert(name);
     focus(compositor, editor);
 }
 
@@ -146,6 +161,7 @@ pub fn pick_agent(compositor: &mut Compositor, editor: &mut Editor) {
     struct Data {
         current: String,
     }
+    editor_view.agent.restore_agent(editor);
     let (agents, _) = editor.config().agent.all_agents();
     let current = editor_view.agent.selected(editor);
     let columns = [
@@ -183,6 +199,7 @@ pub fn switch(compositor: &mut Compositor, editor: &mut Editor, name: &str) {
     };
     let agent = &mut editor_view.agent;
     agent.sync(editor);
+    agent.restore_agent(editor);
     if agent.selected(editor) != name {
         // nobody would see what it asks
         if agent.is_running() {
@@ -424,6 +441,13 @@ struct Session {
     can_load: bool,
     /// The earlier conversation to open as soon as the agent is ready.
     thread: Option<Thread>,
+    /// Whether that was done without the user asking for it.
+    is_restoring: bool,
+    /// Whether the agent has something that can be opened again.
+    is_stored: bool,
+    /// Whether to send the message as soon as the thread is there.
+    sends_when_loaded: bool,
+    lock: Option<ThreadLock>,
     /// The earlier conversation that the agent is sending.
     loading: Option<String>,
     title: Option<String>,
@@ -459,7 +483,14 @@ impl Session {
             name: "Agent".into(),
             is_initialized: false,
             can_load: false,
-            title: thread.as_ref().map(Thread::title),
+            title: thread
+                .as_ref()
+                .filter(|thread| thread.has_title())
+                .map(Thread::title),
+            is_restoring: false,
+            is_stored: false,
+            sends_when_loaded: false,
+            lock: None,
             thread,
             loading: None,
             thread_list: None,
@@ -495,6 +526,7 @@ impl Session {
             Some(id) => {
                 let params = json!({ "sessionId": id, "prompt": content });
                 self.request(Request::Prompt, "session/prompt", params);
+                self.is_stored = true;
             }
             None => self.unsent = Some(content),
         }
@@ -613,6 +645,12 @@ pub struct Agent {
     /// The one before that.
     previous: Option<String>,
     parked: HashMap<String, Parked>,
+    /// The agents that had a conversation since Helix was started. Nothing is restored for them.
+    used: HashSet<String>,
+    /// Whether the agent from the last time was looked up.
+    is_restored: bool,
+    /// What was remembered for the next time.
+    remembered: Option<(PathBuf, String, Option<LastThread>)>,
     /// Not there before the agent is started, and after it ended.
     session: Option<Session>,
     /// The earlier conversation to open when the agent is started.
@@ -634,6 +672,9 @@ impl Default for Agent {
             selected: None,
             previous: None,
             parked: HashMap::new(),
+            used: HashSet::new(),
+            is_restored: false,
+            remembered: None,
             session: None,
             next_thread: None,
             transcript: Transcript::default(),
@@ -652,6 +693,69 @@ impl Agent {
         let running = self.session.as_ref().map(|session| &session.agent);
         let selected = running.or(self.selected.as_ref());
         selected.map_or_else(|| editor.config().agent.all_agents().1, String::clone)
+    }
+
+    /// Goes to the agent that was used in this directory the last time.
+    fn restore_agent(&mut self, editor: &Editor) {
+        if std::mem::replace(&mut self.is_restored, true)
+            || self.session.is_some()
+            || !editor.config().agent.restore
+        {
+            return;
+        }
+        let Some(last) = last::read(&helix_stdx::env::current_working_dir()) else {
+            return;
+        };
+        let (agents, default) = editor.config().agent.all_agents();
+        // a change of the configuration is more recent
+        if last.default_agent == default && agents.contains_key(&last.agent) {
+            self.selected = Some(last.agent);
+        }
+    }
+
+    /// The thread that was open in this directory the last time, unless the agent was used already.
+    fn last_thread(&self, editor: &mut Editor, agent: &str) -> Option<(Thread, ThreadLock)> {
+        if self.used.contains(agent) || !editor.config().agent.restore {
+            return None;
+        }
+        let directory = helix_stdx::env::current_working_dir();
+        let thread = last::read(&directory)?.threads.remove(agent)?;
+        let Some(lock) = ThreadLock::take(&thread.id) else {
+            editor.set_status("The last thread is open in another Helix, this is a new one");
+            return None;
+        };
+        Some((Thread::last(thread, directory), lock))
+    }
+
+    /// Stores what is open for the next time.
+    fn remember(&mut self, editor: &Editor) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if !editor.config().agent.restore {
+            return;
+        }
+        let id = session.id.as_ref().filter(|_| session.is_stored);
+        let thread = id.map(|id| LastThread {
+            id: id.clone(),
+            title: session.title.clone(),
+        });
+        let new = (session.directory.clone(), session.agent.clone(), thread);
+        if self.remembered.as_ref() == Some(&new) {
+            return;
+        }
+        let (directory, agent, thread) = &new;
+        if let (None, Some(thread)) = (&session.lock, thread) {
+            session.lock = ThreadLock::take(&thread.id);
+        }
+        last::update(directory, |last| {
+            last.agent = agent.clone();
+            last.default_agent = editor.config().agent.all_agents().1;
+            if let Some(thread) = thread {
+                last.threads.insert(agent.clone(), thread.clone());
+            }
+        });
+        self.remembered = Some(new);
     }
 
     fn switch(&mut self, editor: &mut Editor, name: &str) {
@@ -681,6 +785,7 @@ impl Agent {
                 editor.set_error(TRUST_HINT);
                 return false;
             }
+            self.restore_agent(editor);
             let name = self.selected(editor);
             let config = editor.config().agent.all_agents().0.remove(&name);
             let Some(config) = config else {
@@ -688,8 +793,18 @@ impl Agent {
                 return false;
             };
             let command = config.command.join(" ");
-            match Session::start(name.clone(), config, self.next_thread.take()) {
-                Ok(session) => {
+            let mut thread = self.next_thread.take();
+            let mut lock = None;
+            let is_restoring = thread.is_none();
+            if is_restoring {
+                (thread, lock) = self.last_thread(editor, &name).unzip();
+            }
+            let is_restoring = is_restoring && thread.is_some();
+            match Session::start(name.clone(), config, thread) {
+                Ok(mut session) => {
+                    session.is_restoring = is_restoring;
+                    session.lock = lock;
+                    self.used.insert(name);
                     if !self.transcript.is_empty() {
                         self.transcript.push_notice(
                             "This is a new conversation, the agent doesn't know what is above. Space i t opens earlier ones.",
@@ -787,6 +902,7 @@ impl Agent {
         {
             self.handle_message(editor, message);
         }
+        self.remember(editor);
 
         let Some(panes) = self.panes else {
             return;
@@ -954,7 +1070,8 @@ impl Agent {
                     }
                 }
                 let mut params = json!({ "cwd": session.directory, "mcpServers": [] });
-                match session.thread.take() {
+                let is_possible = session.can_load || !session.is_restoring;
+                match session.thread.take().filter(|_| is_possible) {
                     Some(thread) => {
                         params["sessionId"] = thread.id.as_str().into();
                         session.loading = Some(thread.id.clone());
@@ -966,11 +1083,33 @@ impl Agent {
             (Request::LoadSession(thread), Ok(mut result)) => {
                 session.loading = None;
                 session.id = Some(thread.id);
+                session.is_stored = true;
+                let sends = std::mem::take(&mut session.sends_when_loaded);
                 if let Ok(options) = Vec::deserialize(result["configOptions"].take()) {
                     session.options = options;
                 }
                 // what was going on when it ended doesn't anymore
                 self.transcript.end_turn();
+                if sends {
+                    self.send(editor);
+                }
+            }
+            (Request::LoadSession(_), Err(err))
+                if session.is_restoring && err.code != client::AUTH_REQUIRED =>
+            {
+                // it may have been deleted
+                self.transcript.push_notice(format!(
+                    "The last thread can't be opened, so this is a new one: {err}"
+                ));
+                session.loading = None;
+                session.title = None;
+                session.lock = None;
+                let agent = &session.agent;
+                last::update(&session.directory, |last| {
+                    last.threads.remove(agent);
+                });
+                let params = json!({ "cwd": session.directory, "mcpServers": [] });
+                session.request(Request::NewSession, "session/new", params);
             }
             (Request::LoadSession(thread), Err(err)) => {
                 let mut text = format!("Unable to open “{}”: {err}", thread.title());
@@ -1022,12 +1161,15 @@ impl Agent {
                     }
                 };
                 session.id = Some(new.session_id);
+                let sends = std::mem::take(&mut session.sends_when_loaded);
                 session.options = new.config_options.unwrap_or_default();
                 for (option, value) in &session.defaults.clone() {
                     session.set_option(option, value, false);
                 }
                 if let Some(content) = session.unsent.take() {
                     session.prompt(content);
+                } else if sends {
+                    self.send(editor);
                 }
             }
             (Request::Initialize | Request::NewSession, Err(err)) => {
@@ -1180,11 +1322,12 @@ impl Agent {
                 editor.set_error("The agent is still working, Ctrl-c stops it");
                 return;
             }
-            if session.is_loading() {
-                editor.set_error("The thread is still loading");
-                return;
-            }
         } else if self.open(editor).is_none() {
+            return;
+        }
+        if let Some(session) = self.session.as_mut().filter(|session| session.is_loading()) {
+            session.sends_when_loaded = true;
+            editor.set_status("The message is sent as soon as the thread is loaded");
             return;
         }
         let content = message::content(editor, text.trim());

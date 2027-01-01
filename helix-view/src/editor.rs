@@ -374,6 +374,9 @@ pub struct AgentConfig {
     pub options: BTreeMap<String, String>,
     /// More agents to switch to, by their names. `claude` and `opencode` are always there.
     pub agents: BTreeMap<String, NamedAgentConfig>,
+    /// Whether to reopen the agent and thread that were last open in the directory. Defaults to
+    /// true.
+    pub restore: bool,
     /// Whether Enter sends the message in insert mode. If not, it starts a new line, and the
     /// message is sent in normal mode. Defaults to true.
     pub enter_sends: bool,
@@ -388,6 +391,7 @@ impl Default for AgentConfig {
             command: vec!["claude-agent-acp".into()],
             options: BTreeMap::new(),
             agents: BTreeMap::new(),
+            restore: true,
             enter_sends: true,
         }
     }

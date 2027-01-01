@@ -60,6 +60,8 @@ When the agent changes a file that is open, the buffer is reloaded, and `u` undo
 
 The agent stores the threads, so they are still there after Helix was closed. With Claude, this includes those from Claude Code in a terminal. The titles come from the agent too. What was said in a thread isn't searched.
 
+The agent and the thread that were last open in a directory are opened again the first time that the pane is opened there after Helix was started. Each agent goes on with its own last thread. `Space-i` `n` starts a new one. If another Helix has the thread open, or it's gone, this starts a new one too. Set `restore = false` in the [`[editor.agent]`](./editor.md#editoragent-section) section to always start with a new one.
+
 The threads of the current directory come first, and then those of all other projects. `%project` searches by project, such as `%project helix`. Opening a thread from another project changes the working directory to it, and only works if that workspace is [trusted](./workspace-trust.md).
 
 A thread keeps its own mode, and `options` from the configuration aren't applied to it. The statusline shows which mode that is.

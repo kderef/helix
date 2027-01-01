@@ -3,8 +3,9 @@
 #
 # $1: the file that it edits
 # $2: where it writes what it gets
+# $3: the end of the id of its session
 
-session='"sessionId":"s"'
+session='"sessionId":"s'$3'"'
 mode=ask
 
 send() { printf '{"jsonrpc":"2.0",%s}\n' "$1"; }
@@ -36,7 +37,8 @@ while IFS= read -r line; do
     *'"method":"session/load"'*'"sessionId":"bad"'*)
         send '"id":'"$id"',"error":{"code":-32002,"message":"Not found"}' ;;
     *'"method":"session/load"'*)
-        session='"sessionId":"new"'
+        session=${line#*\"sessionId\":\"}
+        session='"sessionId":"'${session%%\"*}'"'
         mode=free
         content='"messageId":"u","content":{"type":"text","text"'
         update '"user_message_chunk",'"$content"':"[@agent.rs](file://'"$PWD"'/tests/agent.rs)"}'

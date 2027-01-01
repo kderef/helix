@@ -8,7 +8,7 @@ use helix_stdx::path::fold_home_dir;
 use helix_view::Editor;
 use serde::Deserialize;
 
-use super::{message, open_thread};
+use super::{last::LastThread, message, open_thread};
 use crate::ui::{picker::Injector, Picker, PickerColumn};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -34,6 +34,20 @@ pub struct ThreadList {
 }
 
 impl Thread {
+    /// The thread that was open in a directory.
+    pub fn last(last: LastThread, cwd: PathBuf) -> Self {
+        Self {
+            id: last.id,
+            cwd,
+            title: last.title,
+            updated_at: None,
+        }
+    }
+
+    pub fn has_title(&self) -> bool {
+        self.title.is_some()
+    }
+
     /// A single line that says what it is about.
     pub fn title(&self) -> String {
         let title = self.title.as_deref().unwrap_or_default();
