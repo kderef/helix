@@ -408,6 +408,17 @@ impl MappableCommand {
         file_explorer, "Open file explorer in workspace root",
         file_explorer_in_current_buffer_directory, "Open file explorer at current buffer's directory",
         file_explorer_in_current_directory, "Open file explorer at current working directory",
+        toggle_file_tree, "Open and focus the file tree pane, or close it",
+        focus_file_tree, "Focus the file tree pane, opening it if needed",
+        toggle_terminal, "Open the terminal pane and type into it, or hide it",
+        focus_terminal, "Type into the terminal pane, opening it if needed",
+        toggle_agent, "Open the agent pane and write a message, or hide it",
+        focus_agent, "Write a message to the agent, opening the pane if needed",
+        agent_mention, "Mention the selected lines or the file in the message to the agent",
+        agent_permission, "Answer whether the agent may use a tool",
+        agent_options, "Open picker for the agent's mode, model and other options",
+        agent_stop, "Stop what the agent does",
+        agent_new_session, "Start a new conversation with the agent",
         code_action, "Perform code action",
         buffer_picker, "Open buffer picker",
         jumplist_picker, "Open jumplist picker",
@@ -917,16 +928,23 @@ fn goto_previous_buffer(cx: &mut Context) {
 }
 
 fn goto_buffer(editor: &mut Editor, direction: Direction, count: usize) {
-    let current = view!(editor).doc;
+    let Some(current) = editor.tree.focused_split() else {
+        return;
+    };
+    let current = editor.tree.get(current).doc;
+    let documents = || {
+        let documents = editor.documents.iter();
+        documents.filter_map(|(id, doc)| (!doc.is_pane()).then_some(id))
+    };
 
     let id = match direction {
         Direction::Forward => {
-            let iter = editor.documents.keys();
+            let iter = documents();
             // skip 'count' times past current buffer
             iter.cycle().skip_while(|id| *id != &current).nth(count)
         }
         Direction::Backward => {
-            let iter = editor.documents.keys();
+            let iter = documents();
             // skip 'count' times past current buffer
             iter.rev()
                 .cycle()
@@ -3276,6 +3294,72 @@ fn file_explorer_in_current_directory(cx: &mut Context) {
     }
 }
 
+fn toggle_file_tree(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::file_tree::toggle(compositor, cx.editor)
+    }));
+}
+
+fn focus_file_tree(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::file_tree::focus(compositor, cx.editor)
+    }));
+}
+
+fn toggle_terminal(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::terminal::toggle(compositor, cx.editor)
+    }));
+}
+
+fn focus_terminal(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::terminal::focus(compositor, cx.editor)
+    }));
+}
+
+fn toggle_agent(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::toggle(compositor, cx.editor)
+    }));
+}
+
+fn focus_agent(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::focus(compositor, cx.editor);
+    }));
+}
+
+fn agent_mention(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::mention(compositor, cx.editor)
+    }));
+}
+
+fn agent_permission(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::ask_permission(compositor, cx.editor)
+    }));
+}
+
+fn agent_options(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::pick_option(compositor, cx.editor, None)
+    }));
+}
+
+fn agent_stop(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::stop(compositor, cx.editor)
+    }));
+}
+
+fn agent_new_session(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::new_session(compositor, cx.editor)
+    }));
+}
+
 struct PathStyleConfig {
     directory_style: Style,
     number_style: Style,
@@ -3319,7 +3403,11 @@ impl PathStyleConfig {
 }
 
 fn buffer_picker(cx: &mut Context) {
-    let current = view!(cx.editor).doc;
+    let current = cx
+        .editor
+        .tree
+        .focused_split()
+        .map(|view| cx.editor.tree.get(view).doc);
 
     struct BufferMeta<'a> {
         id: DocumentId,
@@ -3336,14 +3424,14 @@ fn buffer_picker(cx: &mut Context) {
             .map(ToOwned::to_owned)
             .map(helix_stdx::path::get_relative_path),
         is_modified: doc.is_modified(),
-        is_current: doc.id() == current,
+        is_current: Some(doc.id()) == current,
         focused_at: doc.focused_at,
     };
 
     let mut items = cx
         .editor
-        .documents
-        .values()
+        .documents()
+        .filter(|doc| !doc.is_pane())
         .map(new_meta)
         .collect::<Vec<BufferMeta>>();
 
@@ -3461,8 +3549,8 @@ fn jumplist_picker(cx: &mut Context) {
         1, // path
         cx.editor
             .tree
-            .views()
-            .flat_map(|(view, _)| view.jumps.iter().rev().map(|jump| new_meta(view, jump))),
+            .traverse()
+            .flat_map(|(_, view)| view.jumps.iter().rev().map(|jump| new_meta(view, jump))),
         PathStyleConfig::new(&cx.editor.theme),
         |cx, meta, action| {
             cx.editor.switch(meta.id, action);
@@ -6034,7 +6122,21 @@ fn vsplit_new(cx: &mut Context) {
 }
 
 fn wclose(cx: &mut Context) {
-    if cx.editor.tree.views().count() == 1 {
+    if doc!(cx.editor).is_file_tree() {
+        cx.callback.push(Box::new(|compositor, cx| {
+            ui::file_tree::request(compositor, cx.editor, ui::file_tree::Request::Close)
+        }));
+        return;
+    }
+    if doc!(cx.editor).is_terminal() {
+        ui::terminal::hide(cx.editor);
+        return;
+    }
+    if doc!(cx.editor).is_agent() || doc!(cx.editor).is_agent_prompt() {
+        ui::agent::hide(cx.editor);
+        return;
+    }
+    if cx.editor.tree.traverse().count() == 1 {
         if let Err(err) = typed::buffers_remaining_impl(cx.editor) {
             cx.editor.set_error(err.to_string());
             return;
@@ -6046,14 +6148,10 @@ fn wclose(cx: &mut Context) {
 }
 
 fn wonly(cx: &mut Context) {
-    let views = cx
-        .editor
-        .tree
-        .views()
-        .map(|(v, focus)| (v.id, focus))
-        .collect::<Vec<_>>();
-    for (view_id, focus) in views {
-        if !focus {
+    let focused = cx.editor.tree.focused_split();
+    let views: Vec<_> = cx.editor.tree.traverse().map(|(id, _)| id).collect();
+    for view_id in views {
+        if Some(view_id) != focused {
             cx.editor.close(view_id);
         }
     }

@@ -1,6 +1,8 @@
+pub(crate) mod agent;
 mod completion;
 mod document;
 pub(crate) mod editor;
+pub(crate) mod file_tree;
 mod info;
 pub mod lsp;
 mod markdown;
@@ -12,6 +14,7 @@ pub mod prompt;
 mod select;
 mod spinner;
 mod statusline;
+pub(crate) mod terminal;
 mod text;
 mod text_decorations;
 
@@ -31,7 +34,11 @@ pub use select::Select;
 pub use spinner::{ProgressSpinners, Spinner};
 pub use text::Text;
 
-use helix_view::{view::Jump, Editor};
+use helix_view::{
+    editor::{FileExplorerConfig, FilePickerConfig},
+    view::Jump,
+    Editor,
+};
 use tui::text::{Span, Spans};
 
 use std::path::Path;
@@ -225,8 +232,30 @@ pub struct FilePickerData {
 }
 type FilePicker = Picker<PathBuf, FilePickerData>;
 
+/// Goes through what the file picker shows, and the directories.
+fn walk_files(root: &Path, config: &FilePickerConfig) -> ignore::WalkBuilder {
+    let dedup_symlinks = config.deduplicate_links;
+    let absolute_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+
+    let mut walk_builder = ignore::WalkBuilder::new(root);
+    walk_builder
+        .hidden(config.hidden)
+        .parents(config.parents)
+        .ignore(config.ignore)
+        .follow_links(config.follow_symlinks)
+        .git_ignore(config.git_ignore)
+        .git_global(config.git_global)
+        .git_exclude(config.git_exclude)
+        .sort_by_file_name(|name1, name2| name1.cmp(name2))
+        .max_depth(config.max_depth)
+        .filter_entry(move |entry| filter_picker_entry(entry, &absolute_root, dedup_symlinks))
+        .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
+        .add_custom_ignore_filename(".helix/ignore")
+        .types(get_excluded_types());
+    walk_builder
+}
+
 pub fn file_picker(editor: &Editor, root: PathBuf) -> FilePicker {
-    use ignore::WalkBuilder;
     use std::time::Instant;
 
     let config = editor.config();
@@ -237,25 +266,7 @@ pub fn file_picker(editor: &Editor, root: PathBuf) -> FilePicker {
 
     let now = Instant::now();
 
-    let dedup_symlinks = config.file_picker.deduplicate_links;
-    let absolute_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-
-    let mut walk_builder = WalkBuilder::new(&root);
-
-    let mut files = walk_builder
-        .hidden(config.file_picker.hidden)
-        .parents(config.file_picker.parents)
-        .ignore(config.file_picker.ignore)
-        .follow_links(config.file_picker.follow_symlinks)
-        .git_ignore(config.file_picker.git_ignore)
-        .git_global(config.file_picker.git_global)
-        .git_exclude(config.file_picker.git_exclude)
-        .sort_by_file_name(|name1, name2| name1.cmp(name2))
-        .max_depth(config.file_picker.max_depth)
-        .filter_entry(move |entry| filter_picker_entry(entry, &absolute_root, dedup_symlinks))
-        .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
-        .add_custom_ignore_filename(".helix/ignore")
-        .types(get_excluded_types())
+    let mut files = walk_files(&root, &config.file_picker)
         .build()
         .filter_map(|entry| {
             let entry = entry.ok()?;
@@ -372,20 +383,30 @@ pub fn file_explorer(root: PathBuf, editor: &Editor) -> Result<FileExplorer, std
 }
 
 fn directory_content(root: &Path, editor: &Editor) -> Result<Vec<(PathBuf, bool)>, std::io::Error> {
-    use ignore::WalkBuilder;
+    let mut content = directory_entries(root, &editor.config().file_explorer);
 
-    let config = editor.config();
+    if root.parent().is_some() {
+        content.insert(0, (root.join(".."), true));
+    }
+
+    Ok(content)
+}
+
+/// Lists what the file explorer shows of a directory: the path of each entry and whether it's a
+/// directory, with the directories first.
+fn directory_entries(root: &Path, config: &FileExplorerConfig) -> Vec<(PathBuf, bool)> {
+    use ignore::WalkBuilder;
 
     let mut walk_builder = WalkBuilder::new(root);
 
     let mut content: Vec<(PathBuf, bool)> = walk_builder
-        .hidden(config.file_explorer.hidden)
-        .parents(config.file_explorer.parents)
-        .ignore(config.file_explorer.ignore)
-        .follow_links(config.file_explorer.follow_symlinks)
-        .git_ignore(config.file_explorer.git_ignore)
-        .git_global(config.file_explorer.git_global)
-        .git_exclude(config.file_explorer.git_exclude)
+        .hidden(config.hidden)
+        .parents(config.parents)
+        .ignore(config.ignore)
+        .follow_links(config.follow_symlinks)
+        .git_ignore(config.git_ignore)
+        .git_global(config.git_global)
+        .git_exclude(config.git_exclude)
         .max_depth(Some(1))
         .add_custom_ignore_filename(helix_loader::config_dir().join("ignore"))
         .add_custom_ignore_filename(".helix/ignore")
@@ -397,7 +418,7 @@ fn directory_content(root: &Path, editor: &Editor) -> Result<Vec<(PathBuf, bool)
                     let path = entry.path();
                     let is_dir = path.is_dir();
                     let mut path = path.to_path_buf();
-                    if is_dir && path != root && config.file_explorer.flatten_dirs {
+                    if is_dir && path != root && config.flatten_dirs {
                         while let Some(single_child_directory) = get_child_if_single_dir(&path) {
                             path = single_child_directory;
                         }
@@ -410,12 +431,7 @@ fn directory_content(root: &Path, editor: &Editor) -> Result<Vec<(PathBuf, bool)
         .collect();
 
     content.sort_by(|(path1, is_dir1), (path2, is_dir2)| (!is_dir1, path1).cmp(&(!is_dir2, path2)));
-
-    if root.parent().is_some() {
-        content.insert(0, (root.join(".."), true));
-    }
-
-    Ok(content)
+    content
 }
 
 fn get_child_if_single_dir(path: &Path) -> Option<PathBuf> {
@@ -450,7 +466,8 @@ pub mod completers {
     }
 
     pub fn buffer(editor: &Editor, input: &str) -> Vec<Completion> {
-        let names = editor.documents.values().map(|doc| {
+        let documents = editor.documents().filter(|doc| !doc.is_pane());
+        let names = documents.map(|doc| {
             doc.relative_path()
                 .map(|p| p.display().to_string().into())
                 .unwrap_or_else(|| Cow::from(SCRATCH_BUFFER_NAME))

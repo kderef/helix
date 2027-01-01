@@ -1,3 +1,4 @@
+use crate::ui::file_tree::Request;
 use std::fmt::Write;
 use std::io::BufReader;
 use std::ops::{self, Deref};
@@ -68,8 +69,58 @@ impl CommandCompleter {
     }
 }
 
+/// Lets the focused pane handle a command that saves or closes the current buffer. Returns `false`
+/// if no pane has the focus.
+fn pane_request(cx: &mut compositor::Context, request: Request) -> bool {
+    if doc!(cx.editor).is_terminal() {
+        match request {
+            Request::Close | Request::Write { close: true } => ui::terminal::hide(cx.editor),
+            Request::Discard => kill_terminal(cx),
+            Request::Write { close: false } | Request::Reload => cx
+                .editor
+                .set_error("The output of the terminal isn't a file"),
+        }
+        return true;
+    }
+    if doc!(cx.editor).is_agent() || doc!(cx.editor).is_agent_prompt() {
+        cx.jobs
+            .after_event
+            .push(Box::new(move |editor, compositor| match request {
+                Request::Close | Request::Write { close: true } => ui::agent::hide(editor),
+                Request::Discard => ui::agent::end(compositor, editor),
+                Request::Write { close: false } if doc!(editor).is_agent_prompt() => {
+                    ui::agent::send(compositor, editor)
+                }
+                Request::Write { close: false } | Request::Reload => {
+                    editor.set_error("The conversation with the agent isn't a file")
+                }
+            }));
+        return true;
+    }
+    if !doc!(cx.editor).is_file_tree() {
+        return false;
+    }
+    // Keys that follow right away are meant for the popup.
+    cx.jobs
+        .after_event
+        .push(Box::new(move |editor, compositor| {
+            ui::file_tree::request(compositor, editor, request)
+        }));
+    true
+}
+
+/// Ends the program in the terminal pane and closes it.
+fn kill_terminal(cx: &mut compositor::Context) {
+    cx.jobs.after_event.push(Box::new(|editor, compositor| {
+        ui::terminal::kill(compositor, editor)
+    }));
+}
+
 fn exit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if pane_request(cx, Request::Write { close: true }) {
         return Ok(());
     }
 
@@ -90,6 +141,9 @@ fn exit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow:
 
 fn force_exit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if pane_request(cx, Request::Write { close: true }) {
         return Ok(());
     }
 
@@ -114,9 +168,12 @@ fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    if pane_request(cx, Request::Close) {
+        return Ok(());
+    }
 
     // last view and we have unsaved changes
-    if cx.editor.tree.views().count() == 1 {
+    if cx.editor.tree.traverse().count() == 1 {
         buffers_remaining_impl(cx.editor)?
     }
 
@@ -128,6 +185,9 @@ fn quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow
 
 fn force_quit(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if pane_request(cx, Request::Discard) {
         return Ok(());
     }
 
@@ -255,6 +315,13 @@ fn buffer_close(
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    if args.is_empty() && doc!(cx.editor).is_terminal() {
+        kill_terminal(cx);
+        return Ok(());
+    }
+    if args.is_empty() && pane_request(cx, Request::Close) {
+        return Ok(());
+    }
 
     let document_ids = buffer_gather_paths_impl(cx.editor, args);
     buffer_close_by_ids_impl(cx, &document_ids, false)
@@ -266,6 +333,9 @@ fn force_buffer_close(
     event: PromptEvent,
 ) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if args.is_empty() && pane_request(cx, Request::Discard) {
         return Ok(());
     }
 
@@ -282,15 +352,20 @@ fn buffer_gather_others_impl(editor: &mut Editor, skip_visible: bool) -> Vec<Doc
             .collect::<HashSet<_>>();
         editor
             .documents()
+            .filter(|doc| !doc.is_pane())
             .map(|doc| doc.id())
             .filter(|doc_id| !visible_document_ids.contains(doc_id))
             .collect()
     } else {
-        let current_document = &doc!(editor).id();
+        let current_document = editor
+            .tree
+            .focused_split()
+            .map(|view| editor.tree.get(view).doc);
         editor
             .documents()
+            .filter(|doc| !doc.is_pane())
             .map(|doc| doc.id())
-            .filter(|doc_id| doc_id != current_document)
+            .filter(|&doc_id| Some(doc_id) != current_document)
             .collect()
     }
 }
@@ -322,7 +397,11 @@ fn force_buffer_close_others(
 }
 
 fn buffer_gather_all_impl(editor: &mut Editor) -> Vec<DocumentId> {
-    editor.documents().map(|doc| doc.id()).collect()
+    editor
+        .documents()
+        .filter(|doc| !doc.is_pane())
+        .map(|doc| doc.id())
+        .collect()
 }
 
 fn buffer_close_all(
@@ -528,6 +607,15 @@ fn write(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    if doc!(cx.editor).is_file_tree() && !args.is_empty() {
+        bail!("The file tree can't be written to a file");
+    }
+    if doc!(cx.editor).is_agent_prompt() && !args.is_empty() {
+        bail!("The message can't be written to a file");
+    }
+    if pane_request(cx, Request::Write { close: false }) {
+        return Ok(());
+    }
 
     write_impl(
         cx,
@@ -542,6 +630,15 @@ fn write(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow
 
 fn force_write(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if doc!(cx.editor).is_file_tree() && !args.is_empty() {
+        bail!("The file tree can't be written to a file");
+    }
+    if doc!(cx.editor).is_agent_prompt() && !args.is_empty() {
+        bail!("The message can't be written to a file");
+    }
+    if pane_request(cx, Request::Write { close: false }) {
         return Ok(());
     }
 
@@ -564,6 +661,9 @@ fn write_buffer_close(
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    if pane_request(cx, Request::Write { close: true }) {
+        return Ok(());
+    }
 
     write_impl(
         cx,
@@ -584,6 +684,9 @@ fn force_write_buffer_close(
     event: PromptEvent,
 ) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if pane_request(cx, Request::Write { close: true }) {
         return Ok(());
     }
 
@@ -774,6 +877,9 @@ fn write_quit(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> a
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    if pane_request(cx, Request::Write { close: true }) {
+        return Ok(());
+    }
 
     write_impl(
         cx,
@@ -794,6 +900,9 @@ fn force_write_quit(
     event: PromptEvent,
 ) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if pane_request(cx, Request::Write { close: true }) {
         return Ok(());
     }
 
@@ -867,6 +976,13 @@ pub fn write_all_impl(
         .filter_map(|id| {
             let doc = doc!(cx.editor, &id);
             if !doc.is_modified() {
+                return None;
+            }
+            if doc.is_file_tree() {
+                // these changes have to be confirmed
+                if options.write_scratch {
+                    errors.push("the file tree has changes, apply them with :w in its pane");
+                }
                 return None;
             }
             if doc.path().is_none() {
@@ -1019,6 +1135,10 @@ fn force_write_all_quit(
 ) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
+    }
+    let has_changes = |doc: &Document| doc.is_file_tree() && doc.is_modified();
+    if cx.editor.documents().any(has_changes) {
+        bail!("The file tree has changes, apply them with :w in its pane");
     }
     let _ = write_all_impl(
         cx,
@@ -1581,6 +1701,9 @@ fn reload(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyh
     if event != PromptEvent::Validate {
         return Ok(());
     }
+    if pane_request(cx, Request::Reload) {
+        return Ok(());
+    }
 
     let scrolloff = cx.editor.config().scrolloff;
     let trust_full = doc_trust_full(cx.editor);
@@ -1598,61 +1721,57 @@ fn reload(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyh
     Ok(())
 }
 
+/// Discards the changes to a document and reads its file again.
+pub(crate) fn reload_document(editor: &mut Editor, doc_id: DocumentId) -> anyhow::Result<()> {
+    let scrolloff = editor.config().scrolloff;
+    let split = editor.tree.focused_split();
+    let split = split.unwrap_or_else(|| view!(editor).id);
+
+    let doc = doc_mut!(editor, &doc_id);
+    let mut view_ids: Vec<_> = doc.selections().keys().cloned().collect();
+    if view_ids.is_empty() {
+        doc.ensure_view_init(split);
+        view_ids.push(split);
+    }
+    // There is at least 1 view at this point.
+    let view = view_mut!(editor, view_ids[0]);
+
+    // Per-document trust: each doc's workspace may differ.
+    let trust_full = editor
+        .workspace_trust
+        .query(
+            doc.workspace_root(),
+            helix_loader::workspace_trust::TrustQuery::Git,
+        )
+        .is_trusted();
+    doc.reload(view, &editor.diff_providers, trust_full)?;
+
+    if let Some(path) = doc.path().map(ToOwned::to_owned) {
+        editor
+            .language_servers
+            .file_event_handler
+            .file_changed(path);
+    }
+
+    for view_id in view_ids {
+        let view = view_mut!(editor, view_id);
+        if view.doc.eq(&doc_id) {
+            view.ensure_cursor_in_view(doc, scrolloff);
+        }
+    }
+    Ok(())
+}
+
 fn reload_all(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
         return Ok(());
     }
 
-    let scrolloff = cx.editor.config().scrolloff;
-    let view_id = view!(cx.editor).id;
-
-    let docs_view_ids: Vec<(DocumentId, Vec<ViewId>)> = cx
-        .editor
-        .documents_mut()
-        .map(|doc| {
-            let mut view_ids: Vec<_> = doc.selections().keys().cloned().collect();
-
-            if view_ids.is_empty() {
-                doc.ensure_view_init(view_id);
-                view_ids.push(view_id);
-            };
-
-            (doc.id(), view_ids)
-        })
-        .collect();
-
-    for (doc_id, view_ids) in docs_view_ids {
-        let doc = doc_mut!(cx.editor, &doc_id);
-
-        // Every doc is guaranteed to have at least 1 view at this point.
-        let view = view_mut!(cx.editor, view_ids[0]);
-
-        // Per-document trust: each doc's workspace may differ.
-        let trust_full = cx
-            .editor
-            .workspace_trust
-            .query(
-                doc.workspace_root(),
-                helix_loader::workspace_trust::TrustQuery::Git,
-            )
-            .is_trusted();
-        if let Err(error) = doc.reload(view, &cx.editor.diff_providers, trust_full) {
+    let documents = cx.editor.documents().filter(|doc| !doc.is_pane());
+    let documents: Vec<_> = documents.map(|doc| doc.id()).collect();
+    for doc_id in documents {
+        if let Err(error) = reload_document(cx.editor, doc_id) {
             cx.editor.set_error(format!("{}", error));
-            continue;
-        }
-
-        if let Some(path) = doc.path().map(ToOwned::to_owned) {
-            cx.editor
-                .language_servers
-                .file_event_handler
-                .file_changed(path);
-        }
-
-        for view_id in view_ids {
-            let view = view_mut!(cx.editor, view_id);
-            if view.doc.eq(&doc_id) {
-                view.ensure_cursor_in_view(doc, scrolloff);
-            }
         }
     }
 
@@ -1662,6 +1781,9 @@ fn reload_all(cx: &mut compositor::Context, _args: Args, event: PromptEvent) -> 
 /// Update the [`Document`] if it has been modified.
 fn update(cx: &mut compositor::Context, args: Args, event: PromptEvent) -> anyhow::Result<()> {
     if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    if pane_request(cx, Request::Write { close: false }) {
         return Ok(());
     }
 

@@ -282,6 +282,9 @@ This layer is similar to Vim keybindings as Kakoune does not support windows.
 | `J`                    | Swap window downwards                                | `swap_view_down`  |
 | `K`                    | Swap window upwards                                  | `swap_view_up`    |
 | `L`                    | Swap window to the right                             | `swap_view_right` |
+| `e`                    | Focus the [file tree](./file-tree.md), opening it if needed | `focus_file_tree` |
+| `T`                    | Type into the [terminal](./terminal.md), opening it if needed | `focus_terminal` |
+| `i`                    | Write a message to the [agent](./agent.md), opening it if needed | `focus_agent` |
 | `ns`, `nCtrl-s`        | New horizontal split with a scratch buffer           | `hsplit_new`      |
 | `nv`, `nCtrl-v`        | New vertical split with a scratch buffer             | `vsplit_new`      |
 
@@ -296,6 +299,9 @@ This layer is a kludge of mappings, mostly pickers.
 | `f`     | Open file picker at LSP workspace root                                  | `file_picker`                              |
 | `F`     | Open file picker at current working directory                           | `file_picker_in_current_directory`         |
 | `e`     | Open file explorer at workspace root                                     | `file_explorer`                            |
+| `E`     | Open and focus the [file tree](./file-tree.md), or close it             | `toggle_file_tree`                         |
+| `t`     | Open the [terminal](./terminal.md) and type into it, or hide it         | `toggle_terminal`                          |
+| `i`     | Enter [agent mode](./agent.md#keys)                                     | N/A                                        |
 | `.`     | Open file explorer at current buffer's directory                        | `file_explorer_in_current_buffer_directory`|
 | `b`     | Open buffer picker                                                      | `buffer_picker`                            |
 | `j`     | Open jumplist picker                                                    | `jumplist_picker`                          |

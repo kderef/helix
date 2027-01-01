@@ -7,6 +7,9 @@
 - [`[editor.cursor-shape]` Section](#editorcursor-shape-section)
 - [`[editor.file-picker]` Section](#editorfile-picker-section)
 - [`[editor.file-explorer]` Section](#editorfile-explorer-section)
+- [`[editor.file-tree]` Section](#editorfile-tree-section)
+- [`[editor.terminal-pane]` Section](#editorterminal-pane-section)
+- [`[editor.agent]` Section](#editoragent-section)
 - [`[editor.buffer-picker]` Section](#editorbuffer-picker-section)
 - [`[editor.auto-pairs]` Section](#editorauto-pairs-section)
 - [`[editor.auto-save]` Section](#editorauto-save-section)
@@ -250,6 +253,48 @@ Note that the ignore files consulted by the file explorer when `ignore` is set t
 |`git-global` | Enables reading global `.gitignore`, whose path is specified in git's config: `core.excludesfile` option | `false`
 |`git-exclude` | Enables reading `.git/info/exclude` files | `false`
 |`flatten-dirs` | Enables flattening single child directories | `true`
+
+### `[editor.file-tree]` Section
+
+Options for the [file tree pane](./file-tree.md). Which files it lists is set in the [`[editor.file-explorer]`](#editorfile-explorer-section) section. `flatten-dirs` has no effect there.
+
+| Key | Description | Default |
+|--|--|---------|
+|`position` | The side of the editor that the pane is docked to, `left` or `right` | `left`
+|`width` | Width of the pane in columns, including its border. At least 10 columns are used, and at least 20 are left to the editor | `30`
+
+### `[editor.terminal-pane]` Section
+
+Options for the [terminal pane](./terminal.md). Changes to `shell` and `scrollback` apply when the next shell is started.
+
+| Key | Description | Default |
+|--|--|---------|
+|`position` | The side of the editor that the pane is docked to: `bottom`, `top`, `left` or `right` | `bottom`
+|`height` | Height of the pane in lines, including its statusline, if it's at the bottom or top | `15`
+|`width` | Width of the pane in columns, including its border, if it's on the left or right | `80`
+|`shell` | The program to run and its arguments, like `["fish", "--private"]`. Your default shell if it's empty | `[]`
+|`scrollback` | How many lines to keep that were scrolled off the screen | `10000`
+|`escape-to-normal-mode` | Whether `Escape` goes to normal mode unless the program uses the alternate screen. Otherwise it always goes to the program, and `Ctrl-\` goes to normal mode | `true`
+
+### `[editor.agent]` Section
+
+Options for the [agent pane](./agent.md). Changes to `command` and `options` apply to the next conversation.
+
+| Key | Description | Default |
+|--|--|---------|
+|`position` | The side of the editor that the pane is docked to, `left` or `right` | `right`
+|`width` | Width of the pane in columns, including its border. At least 20 columns are left to the editor | `70`
+|`prompt-height` | Height of the message in lines, including its statusline | `8`
+|`command` | The agent to run and its arguments. It has to speak the Agent Client Protocol | `["claude-agent-acp"]`
+|`options` | Options to set in each new conversation, by the ids that the agent gives them | `{}`
+|`enter-sends` | Whether `Enter` sends the message in insert mode. Otherwise it starts a new line | `true`
+
+For example, to let Claude always ask before it changes something, and to choose its model:
+
+```toml
+[editor.agent]
+options = { mode = "default", model = "opus" }
+```
 
 ### `[editor.buffer-picker]` Section
 

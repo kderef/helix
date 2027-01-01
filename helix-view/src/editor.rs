@@ -2,7 +2,8 @@ use crate::{
     annotations::diagnostics::{DiagnosticFilter, InlineDiagnosticsConfig},
     clipboard::ClipboardProvider,
     document::{
-        DocumentOpenError, DocumentSavedEventFuture, DocumentSavedEventResult, Mode, SavePoint,
+        DocumentOpenError, DocumentSavedEventFuture, DocumentSavedEventResult, Mode, Pane,
+        SavePoint,
     },
     events::{DocumentDidClose, DocumentDidOpen, DocumentFocusLost},
     graphics::{CursorKind, Rect},
@@ -11,7 +12,7 @@ use crate::{
     input::KeyEvent,
     register::Registers,
     theme::{self, Theme},
-    tree::{self, Tree},
+    tree::{self, DockKind, Tree},
     view::Jump,
     Document, DocumentId, View, ViewId,
 };
@@ -267,6 +268,156 @@ impl Default for FileExplorerConfig {
     }
 }
 
+/// Options for the file tree pane. What it lists is set by [`FileExplorerConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct FileTreeConfig {
+    /// The side of the editor that the pane is docked to. Defaults to left.
+    pub position: FileTreePosition,
+    /// The width of the pane in columns, including its border. It's reduced if the editor would
+    /// get too narrow. Defaults to 30.
+    pub width: u16,
+}
+
+impl Default for FileTreeConfig {
+    fn default() -> Self {
+        Self {
+            position: FileTreePosition::default(),
+            width: 30,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileTreePosition {
+    #[default]
+    Left,
+    Right,
+}
+
+impl From<FileTreePosition> for tree::Direction {
+    fn from(position: FileTreePosition) -> Self {
+        match position {
+            FileTreePosition::Left => Self::Left,
+            FileTreePosition::Right => Self::Right,
+        }
+    }
+}
+
+/// Options for the terminal pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct TerminalPaneConfig {
+    /// The side of the editor that the pane is docked to. Defaults to bottom.
+    pub position: TerminalPosition,
+    /// The height of the pane in lines, including its statusline, if it's above or below the
+    /// editor. Defaults to 15.
+    pub height: u16,
+    /// The width of the pane in columns, including its border, if it's on the left or right.
+    /// Defaults to 80.
+    pub width: u16,
+    /// The program to run and its arguments. Defaults to the user's shell.
+    pub shell: Vec<String>,
+    /// How many lines to keep that were scrolled off the screen. Defaults to 10000.
+    pub scrollback: usize,
+    /// Whether Escape goes to normal mode unless the program uses the alternate screen, like most
+    /// full screen programs do. If not, it always goes to the program. Defaults to true.
+    pub escape_to_normal_mode: bool,
+}
+
+impl Default for TerminalPaneConfig {
+    fn default() -> Self {
+        Self {
+            position: TerminalPosition::default(),
+            height: 15,
+            width: 80,
+            shell: Vec::new(),
+            scrollback: 10_000,
+            escape_to_normal_mode: true,
+        }
+    }
+}
+
+impl TerminalPaneConfig {
+    fn size(&self) -> u16 {
+        match self.position {
+            TerminalPosition::Bottom | TerminalPosition::Top => self.height,
+            TerminalPosition::Left | TerminalPosition::Right => self.width,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalPosition {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+/// Options for the agent pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// The side of the editor that the pane is docked to. Defaults to right.
+    pub position: AgentPosition,
+    /// The width of the pane in columns, including its border. Defaults to 70.
+    pub width: u16,
+    /// The height of the message box in lines, including its statusline. Defaults to 8.
+    pub prompt_height: u16,
+    /// The ACP agent to run and its arguments. Defaults to `claude-agent-acp`.
+    pub command: Vec<String>,
+    /// Options to set in each new session, by their ids, like `mode` or `model`.
+    pub options: BTreeMap<String, String>,
+    /// Whether Enter sends the message in insert mode. If not, it starts a new line, and the
+    /// message is sent in normal mode. Defaults to true.
+    pub enter_sends: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            position: AgentPosition::default(),
+            width: 70,
+            prompt_height: 8,
+            command: vec!["claude-agent-acp".into()],
+            options: BTreeMap::new(),
+            enter_sends: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentPosition {
+    Left,
+    #[default]
+    Right,
+}
+
+impl From<AgentPosition> for tree::Direction {
+    fn from(position: AgentPosition) -> Self {
+        match position {
+            AgentPosition::Left => Self::Left,
+            AgentPosition::Right => Self::Right,
+        }
+    }
+}
+
+impl From<TerminalPosition> for tree::Direction {
+    fn from(position: TerminalPosition) -> Self {
+        match position {
+            TerminalPosition::Bottom => Self::Down,
+            TerminalPosition::Top => Self::Up,
+            TerminalPosition::Left => Self::Left,
+            TerminalPosition::Right => Self::Right,
+        }
+    }
+}
+
 fn serialize_alphabet<S>(alphabet: &[char], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -367,6 +518,9 @@ pub struct Config {
     pub auto_info: bool,
     pub file_picker: FilePickerConfig,
     pub file_explorer: FileExplorerConfig,
+    pub file_tree: FileTreeConfig,
+    pub terminal_pane: TerminalPaneConfig,
+    pub agent: AgentConfig,
     /// Configuration of the statusline elements
     pub statusline: StatusLineConfig,
     /// Shape for cursor in each mode
@@ -1179,6 +1333,9 @@ impl Default for Config {
             auto_info: true,
             file_picker: FilePickerConfig::default(),
             file_explorer: FileExplorerConfig::default(),
+            file_tree: FileTreeConfig::default(),
+            terminal_pane: TerminalPaneConfig::default(),
+            agent: AgentConfig::default(),
             statusline: StatusLineConfig::default(),
             cursor_shape: CursorShapeConfig::default(),
             true_color: false,
@@ -1293,6 +1450,8 @@ pub struct Editor {
 
     pub idle_timer: Pin<Box<Sleep>>,
     redraw_timer: Pin<Box<Sleep>>,
+    /// When the editor was last redrawn because of a request.
+    last_redraw: Instant,
     last_motion: Option<Motion>,
     pub last_completion: Option<CompleteAction>,
     pub last_cwd: Option<PathBuf>,
@@ -1375,6 +1534,33 @@ impl Action {
     }
 }
 
+fn pane_gutters(kind: DockKind) -> GutterConfig {
+    match kind {
+        DockKind::FileTree => vec![GutterType::Spacer].into(),
+        // the program uses the full width
+        DockKind::Terminal => Vec::new().into(),
+        DockKind::Agent | DockKind::AgentPrompt => vec![GutterType::Spacer].into(),
+    }
+}
+
+/// A change to a file that language servers are told about.
+#[derive(Debug, Clone, Copy)]
+pub enum FileOperation<'a> {
+    Create {
+        path: &'a Path,
+        is_dir: bool,
+    },
+    Rename {
+        old: &'a Path,
+        new: &'a Path,
+        is_dir: bool,
+    },
+    Delete {
+        path: &'a Path,
+        is_dir: bool,
+    },
+}
+
 /// Error thrown on failed document closed
 pub enum CloseError {
     /// Document doesn't exist
@@ -1431,6 +1617,7 @@ impl Editor {
             autoinfo: None,
             idle_timer: Box::pin(sleep(conf.idle_timeout)),
             redraw_timer: Box::pin(sleep(Duration::MAX)),
+            last_redraw: Instant::now(),
             last_motion: None,
             last_completion: None,
             last_cwd: None,
@@ -1606,13 +1793,9 @@ impl Editor {
 
     /// moves/renames a path, invoking any event handlers (currently only lsp)
     /// and calling `set_doc_path` if the file is open in the editor
-    pub fn move_path(&mut self, old_path: &Path, new_path: &Path) -> io::Result<()> {
-        let new_path = canonicalize(new_path);
-        // sanity check
-        if old_path == new_path {
-            return Ok(());
-        }
-        let is_dir = old_path.is_dir();
+    /// Asks the language servers for the edits that should be made before a file operation, and
+    /// applies them.
+    pub fn will_change_file(&mut self, operation: &FileOperation) {
         let language_servers: Vec<_> = self
             .language_servers
             .iter_clients()
@@ -1620,22 +1803,72 @@ impl Editor {
             .cloned()
             .collect();
         for language_server in language_servers {
-            let Some(request) = language_server.will_rename(old_path, &new_path, is_dir) else {
-                continue;
-            };
             // This blocks the main tokio task, so run it outside the cooperative budget. Once the
             // budget is spent, the reply and the timeout would both stay pending forever.
-            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
-                Ok(edit) => edit.unwrap_or_default(),
-                Err(err) => {
-                    log::error!("invalid willRename response: {err:?}");
+            let response = match *operation {
+                FileOperation::Create { path, is_dir } => language_server
+                    .will_create(path, is_dir)
+                    .map(|request| helix_lsp::block_on(tokio::task::unconstrained(request))),
+                FileOperation::Rename { old, new, is_dir } => language_server
+                    .will_rename(old, new, is_dir)
+                    .map(|request| helix_lsp::block_on(tokio::task::unconstrained(request))),
+                FileOperation::Delete { path, is_dir } => language_server
+                    .will_delete(path, is_dir)
+                    .map(|request| helix_lsp::block_on(tokio::task::unconstrained(request))),
+            };
+            let edit = match response {
+                Some(Ok(edit)) => edit.unwrap_or_default(),
+                Some(Err(err)) => {
+                    log::error!("invalid response to {operation:?}: {err:?}");
                     continue;
                 }
+                None => continue,
             };
             if let Err(err) = self.apply_workspace_edit(language_server.offset_encoding(), &edit) {
                 log::error!("failed to apply workspace edit: {err:?}")
             }
         }
+    }
+
+    /// Tells the language servers about a file operation that was done.
+    pub fn did_change_file(&mut self, operation: &FileOperation) {
+        for ls in self.language_servers.iter_clients() {
+            // A new language server might have been started in `set_doc_path` and won't
+            // be initialized yet. Skip the notification for this server.
+            if !ls.is_initialized() {
+                continue;
+            }
+            match *operation {
+                FileOperation::Create { path, is_dir } => ls.did_create(path, is_dir),
+                FileOperation::Rename { old, new, is_dir } => ls.did_rename(old, new, is_dir),
+                FileOperation::Delete { path, is_dir } => ls.did_delete(path, is_dir),
+            };
+        }
+        let handler = &self.language_servers.file_event_handler;
+        match *operation {
+            FileOperation::Create { path, .. } | FileOperation::Delete { path, .. } => {
+                handler.file_changed(path.to_owned());
+            }
+            FileOperation::Rename { old, new, .. } => {
+                handler.file_changed(old.to_owned());
+                handler.file_changed(new.to_owned());
+            }
+        }
+    }
+
+    /// moves/renames a path, invoking any event handlers (currently only lsp)
+    /// and calling `set_doc_path` if the file is open in the editor
+    pub fn move_path(&mut self, old_path: &Path, new_path: &Path) -> io::Result<()> {
+        let new_path = canonicalize(new_path);
+        // sanity check
+        if old_path == new_path {
+            return Ok(());
+        }
+        self.will_change_file(&FileOperation::Rename {
+            old: old_path,
+            new: &new_path,
+            is_dir: old_path.is_dir(),
+        });
 
         if old_path.exists() {
             fs::rename(old_path, &new_path)?;
@@ -1644,47 +1877,21 @@ impl Editor {
         if let Some(doc) = self.document_by_path(old_path) {
             self.set_doc_path(doc.id(), &new_path);
         }
-        let is_dir = new_path.is_dir();
-        for ls in self.language_servers.iter_clients() {
-            // A new language server might have been started in `set_doc_path` and won't
-            // be initialized yet. Skip the `did_rename` notification for this server.
-            if !ls.is_initialized() {
-                continue;
-            }
-            ls.did_rename(old_path, &new_path, is_dir);
-        }
-        self.language_servers
-            .file_event_handler
-            .file_changed(old_path.to_owned());
-        self.language_servers
-            .file_event_handler
-            .file_changed(new_path);
+        self.did_change_file(&FileOperation::Rename {
+            old: old_path,
+            new: &new_path,
+            is_dir: new_path.is_dir(),
+        });
         Ok(())
     }
 
     pub fn create_path(&mut self, path: &Path, is_dir: bool) -> io::Result<()> {
         let path = canonicalize(path);
-        let language_servers: Vec<_> = self
-            .language_servers
-            .iter_clients()
-            .filter(|client| client.is_initialized())
-            .cloned()
-            .collect();
-        for language_server in language_servers {
-            let Some(request) = language_server.will_create(&path, is_dir) else {
-                continue;
-            };
-            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
-                Ok(edit) => edit.unwrap_or_default(),
-                Err(err) => {
-                    log::error!("invalid willCreate response: {err:?}");
-                    continue;
-                }
-            };
-            if let Err(err) = self.apply_workspace_edit(language_server.offset_encoding(), &edit) {
-                log::error!("failed to apply workspace edit: {err:?}")
-            }
-        }
+        let operation = FileOperation::Create {
+            path: &path,
+            is_dir,
+        };
+        self.will_change_file(&operation);
 
         if let Some(dir) = path.parent() {
             if !dir.is_dir() {
@@ -1697,40 +1904,18 @@ impl Editor {
             fs::write(&path, [])?;
         }
 
-        for ls in self.language_servers.iter_clients() {
-            if !ls.is_initialized() {
-                continue;
-            }
-            ls.did_create(&path, is_dir);
-        }
-        self.language_servers.file_event_handler.file_changed(path);
+        self.did_change_file(&operation);
         Ok(())
     }
 
     pub fn delete_path(&mut self, path: &Path, recursive: bool) -> io::Result<()> {
         let path = canonicalize(path);
         let is_dir = path.is_dir();
-        let language_servers: Vec<_> = self
-            .language_servers
-            .iter_clients()
-            .filter(|client| client.is_initialized())
-            .cloned()
-            .collect();
-        for language_server in language_servers {
-            let Some(request) = language_server.will_delete(&path, is_dir) else {
-                continue;
-            };
-            let edit = match helix_lsp::block_on(tokio::task::unconstrained(request)) {
-                Ok(edit) => edit.unwrap_or_default(),
-                Err(err) => {
-                    log::error!("invalid willDelete response: {err:?}");
-                    continue;
-                }
-            };
-            if let Err(err) = self.apply_workspace_edit(language_server.offset_encoding(), &edit) {
-                log::error!("failed to apply workspace edit: {err:?}")
-            }
-        }
+        let operation = FileOperation::Delete {
+            path: &path,
+            is_dir,
+        };
+        self.will_change_file(&operation);
 
         if is_dir {
             if recursive {
@@ -1742,13 +1927,7 @@ impl Editor {
             fs::remove_file(&path)?;
         }
 
-        for ls in self.language_servers.iter_clients() {
-            if !ls.is_initialized() {
-                continue;
-            }
-            ls.did_delete(&path, is_dir);
-        }
-        self.language_servers.file_event_handler.file_changed(path);
+        self.did_change_file(&operation);
         Ok(())
     }
 
@@ -1892,7 +2071,10 @@ impl Editor {
 
         for (view, _) in self.tree.views_mut() {
             let doc = doc_mut!(self, &view.doc);
-            view.gutters = config.gutters.clone();
+            view.gutters = match &doc.pane {
+                Some(pane) => pane_gutters(pane.kind),
+                None => config.gutters.clone(),
+            };
             view.ensure_cursor_in_view(doc, config.scrolloff)
         }
     }
@@ -1916,6 +2098,19 @@ impl Editor {
         if !self.documents.contains_key(&id) {
             log::error!("cannot switch to document that does not exist (anymore)");
             return;
+        }
+
+        // Panes stay where they are, and documents open in the splits.
+        if let Some(pane) = &self.documents[&id].pane {
+            if let Some(view_id) = self.tree.docked(pane.kind) {
+                self.focus(view_id);
+            }
+            return;
+        }
+        if !matches!(action, Action::Load) && self.tree.is_docked(self.tree.focus) {
+            if let Some(view_id) = self.tree.focused_split() {
+                self.focus(view_id);
+            }
         }
 
         if !matches!(action, Action::Load) {
@@ -1978,7 +2173,7 @@ impl Editor {
                 return;
             }
             Action::Load => {
-                let view_id = view!(self).id;
+                let view_id = self.tree.focused_split().unwrap_or_else(|| view!(self).id);
                 let doc = doc_mut!(self, &id);
                 doc.ensure_view_init(view_id);
                 doc.mark_as_focused();
@@ -2069,6 +2264,103 @@ impl Editor {
         Ok(doc_id)
     }
 
+    /// Shows `text` as the listing of the directory `name` in a pane beside the splits. This
+    /// replaces a listing that is already shown, with its history.
+    pub fn set_file_tree(&mut self, name: String, text: &str) -> (ViewId, DocumentId) {
+        let mut doc = Document::from(
+            text.into(),
+            None,
+            self.config.clone(),
+            self.syn_loader.clone(),
+        );
+        doc.pane = Some(Pane::new(DockKind::FileTree, name));
+        doc.line_ending = helix_core::LineEnding::LF;
+        doc.indent_style = helix_core::indent::IndentStyle::Spaces(2);
+        let doc_id = self.new_document(doc);
+
+        let mut view = View::new(doc_id, pane_gutters(DockKind::FileTree));
+        let view_id = if let Some(view_id) = self.tree.docked(DockKind::FileTree) {
+            let docked = self.tree.get_mut(view_id);
+            view.id = view_id;
+            view.area = docked.area;
+            let old = std::mem::replace(docked, view);
+            self.remove_pane_document(old.doc);
+            view_id
+        } else {
+            let config = self.config().file_tree.clone();
+            let side = config.position.into();
+            self.tree.dock(DockKind::FileTree, view, side, config.width)
+        };
+        doc_mut!(self, &doc_id).ensure_view_init(view_id);
+        self._refresh();
+        (view_id, doc_id)
+    }
+
+    /// Opens an empty pane for the output of a terminal, which must not be open yet.
+    pub fn open_terminal_pane(&mut self, name: String) -> (ViewId, DocumentId) {
+        let mut doc = Document::from(
+            "\n".into(),
+            None,
+            self.config.clone(),
+            self.syn_loader.clone(),
+        );
+        doc.pane = Some(Pane::new(DockKind::Terminal, name));
+        doc.line_ending = helix_core::LineEnding::LF;
+        let doc_id = self.new_document(doc);
+
+        let view = View::new(doc_id, pane_gutters(DockKind::Terminal));
+        let config = self.config().terminal_pane.clone();
+        let side = config.position.into();
+        let view_id = self
+            .tree
+            .dock(DockKind::Terminal, view, side, config.size());
+        doc_mut!(self, &doc_id).ensure_view_init(view_id);
+        self._refresh();
+        (view_id, doc_id)
+    }
+
+    /// Opens the panes of the agent, which must not be open yet: one for its output, and one for
+    /// `prompt`, the message to it.
+    pub fn open_agent_panes(
+        &mut self,
+        name: String,
+        prompt: helix_core::Rope,
+    ) -> [(ViewId, DocumentId); 2] {
+        let config = self.config().agent.clone();
+        let layouts = [
+            (DockKind::Agent, name, "\n".into(), config.width),
+            (
+                DockKind::AgentPrompt,
+                "Message".into(),
+                prompt,
+                config.prompt_height,
+            ),
+        ];
+        let panes = layouts.map(|(kind, name, text, size)| {
+            let mut doc = Document::from(text, None, self.config.clone(), self.syn_loader.clone());
+            doc.pane = Some(Pane::new(kind, name));
+            doc.line_ending = helix_core::LineEnding::LF;
+            doc.indent_style = helix_core::indent::IndentStyle::Spaces(4);
+            let loader = self.syn_loader.load();
+            if let Err(err) = doc.set_language_by_language_id("markdown", &loader) {
+                log::warn!("No highlighting for the agent: {err}");
+            }
+            drop(loader);
+            let doc_id = self.new_document(doc);
+            let view = View::new(doc_id, pane_gutters(kind));
+            let view_id = self.tree.dock(kind, view, config.position.into(), size);
+            doc_mut!(self, &doc_id).ensure_view_init(view_id);
+            (view_id, doc_id)
+        });
+        self._refresh();
+        panes
+    }
+
+    fn remove_pane_document(&mut self, doc_id: DocumentId) {
+        self.saves.remove(&doc_id);
+        self.documents.remove(&doc_id);
+    }
+
     pub fn document_id_by_path(&self, path: &Path) -> Option<DocumentId> {
         self.document_by_path(path).map(|doc| doc.id)
     }
@@ -2125,7 +2417,14 @@ impl Editor {
         for doc in self.documents_mut() {
             doc.remove_view(id);
         }
+        let pane = self.tree.is_docked(id).then(|| self.tree.get(id).doc);
+        if pane.is_some() && self.tree.focus == id {
+            self.mode = Mode::Normal;
+        }
         self.tree.remove(id);
+        if let Some(doc_id) = pane {
+            self.remove_pane_document(doc_id);
+        }
         self._refresh();
     }
 
@@ -2182,12 +2481,12 @@ impl Editor {
         // If the document we removed was visible in all views, we will have no more views. We don't
         // want to close the editor just for a simple buffer close, so we need to create a new view
         // containing either an existing document, or a brand new document.
-        if self.tree.views().next().is_none() {
+        if self.tree.traverse().next().is_none() {
             let doc_id = self
                 .documents
                 .iter()
+                .find(|(_, doc)| !doc.is_pane())
                 .map(|(&doc_id, _)| doc_id)
-                .next()
                 .unwrap_or_else(|| {
                     self.new_document(Document::default(
                         self.config.clone(),
@@ -2246,9 +2545,35 @@ impl Editor {
     }
 
     pub fn resize(&mut self, area: Rect) {
-        if self.tree.resize(area) {
+        let config = self.config();
+        let (files, terminal) = (&config.file_tree, &config.terminal_pane);
+        let agent = &config.agent;
+        let is_changed = self.tree.resize(area)
+            | self
+                .tree
+                .set_dock_layout(DockKind::FileTree, files.position.into(), files.width)
+            | self.tree.set_dock_layout(
+                DockKind::Terminal,
+                terminal.position.into(),
+                terminal.size(),
+            )
+            | self
+                .tree
+                .set_dock_layout(DockKind::Agent, agent.position.into(), agent.width)
+            | self.tree.set_dock_layout(
+                DockKind::AgentPrompt,
+                agent.position.into(),
+                agent.prompt_height,
+            );
+        if is_changed {
             self._refresh();
-        };
+        }
+        // don't type into a pane that there is no room for
+        if !self.tree.is_empty() && !self.tree.is_visible(self.tree.focus) {
+            if let Some(view_id) = self.tree.focused_split() {
+                self.focus(view_id);
+            }
+        }
     }
 
     pub fn focus(&mut self, view_id: ViewId) {
@@ -2262,6 +2587,9 @@ impl Editor {
         doc.append_changes_to_history(view);
         self.ensure_cursor_in_view(view_id);
 
+        if !self.tree.is_docked(self.tree.focus) {
+            self.tree.set_previous_split(self.tree.focus);
+        }
         let prev_id = std::mem::replace(&mut self.tree.focus, view_id);
         doc_mut!(self).mark_as_focused();
 
@@ -2282,7 +2610,7 @@ impl Editor {
 
     pub fn focus_direction(&mut self, direction: tree::Direction) {
         let current_view = self.tree.focus;
-        if let Some(id) = self.tree.find_split_in_direction(current_view, direction) {
+        if let Some(id) = self.tree.find_in_direction(current_view, direction) {
             self.focus(id)
         }
     }
@@ -2460,7 +2788,10 @@ impl Editor {
                 _ = helix_event::redraw_requested() => {
                     if  !self.needs_redraw{
                         self.needs_redraw = true;
-                        let timeout = Instant::now() + Duration::from_millis(33);
+                        // Don't delay the first of a series of redraws much, which is what makes
+                        // typing in the terminal pane feel slow.
+                        let timeout = (Instant::now() + Duration::from_millis(3))
+                            .max(self.last_redraw + Duration::from_millis(33));
                         if timeout < self.idle_timer.deadline() && timeout < self.redraw_timer.deadline(){
                             self.redraw_timer.as_mut().reset(timeout)
                         }
@@ -2468,6 +2799,7 @@ impl Editor {
                 }
 
                 _ = &mut self.redraw_timer  => {
+                    self.last_redraw = Instant::now();
                     self.redraw_timer.as_mut().reset(Instant::now() + Duration::from_secs(86400 * 365 * 30));
                     return EditorEvent::Redraw
                 }
