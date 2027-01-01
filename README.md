@@ -7,4 +7,4 @@
 
 
 
-See the [README_ORIGINAL.md](original README) for more detals
+See the [./README_ORIGINAL.md](original README) for more detals
