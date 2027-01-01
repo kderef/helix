@@ -147,6 +147,7 @@ pub fn new_session(compositor: &mut Compositor, editor: &mut Editor) {
     if editor.config().agent.restore {
         last::update(&helix_stdx::env::current_working_dir(), |last| {
             last.threads.remove(&name);
+            last.new.insert(name.clone());
         });
     }
     agent.used.insert(name);
@@ -411,6 +412,8 @@ enum Request {
     NewSession,
     LoadSession(Thread),
     ListSessions,
+    /// Lists the threads to continue the latest one.
+    FindLatest,
     Prompt,
     SetOption {
         id: String,
@@ -443,6 +446,8 @@ struct Session {
     thread: Option<Thread>,
     /// Whether that was done without the user asking for it.
     is_restoring: bool,
+    /// Whether to continue the latest thread, as none is remembered.
+    finds_latest: bool,
     /// Whether the agent has something that can be opened again.
     is_stored: bool,
     /// Whether to send the message as soon as the thread is there.
@@ -488,6 +493,7 @@ impl Session {
                 .filter(|thread| thread.has_title())
                 .map(Thread::title),
             is_restoring: false,
+            finds_latest: false,
             is_stored: false,
             sends_when_loaded: false,
             lock: None,
@@ -533,7 +539,20 @@ impl Session {
     }
 
     fn is_loading(&self) -> bool {
-        self.thread.is_some() || self.loading.is_some()
+        self.thread.is_some() || self.loading.is_some() || self.finds_latest
+    }
+
+    /// Starts the conversation, with an earlier one if there is one to load.
+    fn open_thread(&mut self, thread: Option<Thread>) {
+        let mut params = json!({ "cwd": self.directory, "mcpServers": [] });
+        match thread {
+            Some(thread) => {
+                params["sessionId"] = thread.id.as_str().into();
+                self.loading = Some(thread.id.clone());
+                self.request(Request::LoadSession(thread), "session/load", params);
+            }
+            None => self.request(Request::NewSession, "session/new", params),
+        }
     }
 
     fn list_threads(&mut self, injector: ThreadInjector) {
@@ -633,6 +652,14 @@ struct Panes {
     prompt: (ViewId, DocumentId),
 }
 
+/// How to go on when the agent is started.
+enum Restore {
+    Nothing,
+    /// Whatever was used last, as Helix doesn't know.
+    Latest,
+    Thread(Thread, ThreadLock),
+}
+
 /// The conversation with an agent while another one is used.
 struct Parked {
     session: Option<Session>,
@@ -713,18 +740,24 @@ impl Agent {
         }
     }
 
-    /// The thread that was open in this directory the last time, unless the agent was used already.
-    fn last_thread(&self, editor: &mut Editor, agent: &str) -> Option<(Thread, ThreadLock)> {
+    /// What to go on with in this directory. Nothing if the agent was used already.
+    fn last_thread(&self, editor: &mut Editor, agent: &str) -> Restore {
         if self.used.contains(agent) || !editor.config().agent.restore {
-            return None;
+            return Restore::Nothing;
         }
         let directory = helix_stdx::env::current_working_dir();
-        let thread = last::read(&directory)?.threads.remove(agent)?;
+        let mut last = last::read(&directory).unwrap_or_default();
+        let Some(thread) = last.threads.remove(agent) else {
+            return match last.new.contains(agent) {
+                true => Restore::Nothing,
+                false => Restore::Latest,
+            };
+        };
         let Some(lock) = ThreadLock::take(&thread.id) else {
             editor.set_status("The last thread is open in another Helix, this is a new one");
-            return None;
+            return Restore::Nothing;
         };
-        Some((Thread::last(thread, directory), lock))
+        Restore::Thread(Thread::last(thread, directory), lock)
     }
 
     /// Stores what is open for the next time.
@@ -753,6 +786,7 @@ impl Agent {
             last.default_agent = editor.config().agent.all_agents().1;
             if let Some(thread) = thread {
                 last.threads.insert(agent.clone(), thread.clone());
+                last.new.remove(agent);
             }
         });
         self.remembered = Some(new);
@@ -793,17 +827,20 @@ impl Agent {
                 return false;
             };
             let command = config.command.join(" ");
-            let mut thread = self.next_thread.take();
-            let mut lock = None;
-            let is_restoring = thread.is_none();
-            if is_restoring {
-                (thread, lock) = self.last_thread(editor, &name).unzip();
-            }
-            let is_restoring = is_restoring && thread.is_some();
+            let restore = match self.next_thread.is_some() {
+                true => Restore::Nothing,
+                false => self.last_thread(editor, &name),
+            };
+            let finds_latest = matches!(restore, Restore::Latest);
+            let (thread, lock) = match restore {
+                Restore::Thread(thread, lock) => (Some(thread), Some(lock)),
+                _ => (self.next_thread.take(), None),
+            };
             match Session::start(name.clone(), config, thread) {
                 Ok(mut session) => {
-                    session.is_restoring = is_restoring;
+                    session.is_restoring = lock.is_some();
                     session.lock = lock;
+                    session.finds_latest = finds_latest;
                     self.used.insert(name);
                     if !self.transcript.is_empty() {
                         self.transcript.push_notice(
@@ -1069,16 +1106,32 @@ impl Agent {
                         editor.set_error(NO_THREADS);
                     }
                 }
-                let mut params = json!({ "cwd": session.directory, "mcpServers": [] });
                 let is_possible = session.can_load || !session.is_restoring;
-                match session.thread.take().filter(|_| is_possible) {
-                    Some(thread) => {
-                        params["sessionId"] = thread.id.as_str().into();
-                        session.loading = Some(thread.id.clone());
-                        session.request(Request::LoadSession(thread), "session/load", params);
-                    }
-                    None => session.request(Request::NewSession, "session/new", params),
+                let thread = session.thread.take().filter(|_| is_possible);
+                session.finds_latest &= session.can_load;
+                if session.finds_latest {
+                    let params = json!({ "cwd": session.directory });
+                    session.request(Request::FindLatest, "session/list", params);
+                } else {
+                    session.open_thread(thread);
                 }
+            }
+            (Request::FindLatest, result) => {
+                session.finds_latest = false;
+                let list = result
+                    .ok()
+                    .and_then(|list| ThreadList::deserialize(list).ok());
+                let threads = list.map_or_else(Vec::new, |list| list.sessions);
+                let latest = threads::latest(threads, &session.directory);
+                let latest = latest.and_then(|thread| {
+                    session.lock = Some(ThreadLock::take(&thread.id)?);
+                    Some(thread)
+                });
+                if let Some(thread) = &latest {
+                    session.is_restoring = true;
+                    session.title = Some(thread.title());
+                }
+                session.open_thread(latest);
             }
             (Request::LoadSession(thread), Ok(mut result)) => {
                 session.loading = None;
@@ -1108,8 +1161,7 @@ impl Agent {
                 last::update(&session.directory, |last| {
                     last.threads.remove(agent);
                 });
-                let params = json!({ "cwd": session.directory, "mcpServers": [] });
-                session.request(Request::NewSession, "session/new", params);
+                session.open_thread(None);
             }
             (Request::LoadSession(thread), Err(err)) => {
                 let mut text = format!("Unable to open “{}”: {err}", thread.title());

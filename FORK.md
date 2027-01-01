@@ -31,7 +31,7 @@
   - [ ] Delete and rename threads from the menu (idea), work on several threads at once (idea)
   - [ ] Queue messages while the agent works (idea)
   - [x] Switch between agents (`space i s` or `/agent`), opencode was tried with a stand-in model
-  - [x] Reopen the last agent and thread of each directory
+  - [x] Reopen the last agent and thread of each directory, or the agent's latest one there if none is recorded
   - [ ] Switch while an agent works, and say when it's done (idea)
 
 ## Notes

@@ -2,7 +2,7 @@
 //! used there.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, TryLockError},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -26,6 +26,8 @@ pub struct Last {
     pub default_agent: String,
     /// The thread of each agent.
     pub threads: BTreeMap<String, LastThread>,
+    /// The agents for which the user wanted a new thread after the last one.
+    pub new: BTreeSet<String>,
 }
 
 type Directories = BTreeMap<String, Last>;

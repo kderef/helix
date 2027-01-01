@@ -48,6 +48,12 @@ impl Thread {
         self.title.is_some()
     }
 
+    /// Whether nothing was said in it yet, as far as the title tells. Opencode stores such threads.
+    fn is_blank(&self) -> bool {
+        let title = self.title.as_deref().unwrap_or_default();
+        title.is_empty() || title.starts_with("New session - ")
+    }
+
     /// A single line that says what it is about.
     pub fn title(&self) -> String {
         let title = self.title.as_deref().unwrap_or_default();
@@ -84,6 +90,13 @@ pub fn sort(threads: &mut [Thread], project: &Path) {
         let is_other = thread.cwd != project;
         (is_other, std::cmp::Reverse(thread.updated_at()))
     });
+}
+
+/// The thread of this directory that was used last.
+pub fn latest(mut threads: Vec<Thread>, directory: &Path) -> Option<Thread> {
+    threads.retain(|thread| thread.cwd == directory && !thread.is_blank());
+    sort(&mut threads, directory);
+    threads.into_iter().next()
 }
 
 pub struct Data {
@@ -156,7 +169,15 @@ mod test {
             thread("d", "/project", "2027-01-02T00:00:00+01:00"),
         ];
         sort(&mut threads, Path::new("/project"));
-        assert_eq!(threads.map(|thread| thread.id), ["d", "b", "c", "a"]);
+        let ids = threads.each_ref().map(|thread| thread.id.as_str());
+        assert_eq!(ids, ["d", "b", "c", "a"]);
+
+        // the ones without a title were only opened
+        threads[1].title = Some("Fix it".into());
+        threads[3].title = Some("Elsewhere".into());
+        threads[0].title = Some("New session - 2027-01-02T00:00:00.000Z".into());
+        let latest = latest(threads.into(), Path::new("/project"));
+        assert_eq!(latest.unwrap().id, "b");
     }
 
     #[test]

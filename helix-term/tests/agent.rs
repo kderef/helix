@@ -592,12 +592,20 @@ async fn restoring() -> anyhow::Result<()> {
     };
     const LOADED: &str = "> @tests/agent.rs is slow\n\nI see\n\n- Work";
 
+    // nothing is remembered yet, so this is the latest one that the agent has for the directory
     let mut test = start("one")?;
-    test.keys("<space>iihi<ret>").await;
+    test.keys("<space>ii").await;
+    test.wait_for(LOADED).await;
+    test.wait_for_state("Write docs").await;
+    assert!(test.log().contains(r#""sessionId":"old""#));
+    test.keys("<esc><space>in").await;
+    test.wait_for_settings("Ask first").await;
+    test.keys("hi<ret>").await;
     test.wait_for("> hi\n\nHello there\n\nBye").await;
     test.keys("/agent two<ret>").await;
+    test.wait_for(LOADED).await;
+    test.keys("<esc><space>in").await;
     test.wait_for_settings("Ask first").await;
-    assert!(!test.log().contains("session/load"));
     test.keys("hey<ret>").await;
     test.wait_for("> hey\n\nHello there\n\nBye").await;
 
