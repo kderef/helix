@@ -16,7 +16,7 @@ use helix_term::{application::Application, commands::MappableCommand};
 use helix_view::{
     current_ref, doc,
     document::Mode,
-    editor::AgentPosition,
+    editor::{AgentPosition, NamedAgentConfig},
     input::parse_macro,
     tree::{Direction, DockKind},
     Document,
@@ -312,7 +312,7 @@ async fn stopping() -> anyhow::Result<()> {
     test.keys("<space>ii<space>iifail<ret>").await;
     test.wait("error", |test| {
         let text = transcript(&test.app).unwrap().text().to_string();
-        text.contains("Authentication required\nRun `claude`")
+        text.contains("Authentication required\nLog in to the agent")
     })
     .await;
     test.keys("crash<ret>").await;
@@ -493,6 +493,62 @@ async fn threads() -> anyhow::Result<()> {
         assert_eq!(test.message(), "draft\n");
     }
     test.wait_for("Unable to open “Broken”: Not found").await;
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching() -> anyhow::Result<()> {
+    let mut test = Test::new(|config| {
+        let agent = &mut config.editor.agent;
+        let other = NamedAgentConfig {
+            command: agent.command.clone(),
+            options: [("mode".to_string(), "free".to_string())].into(),
+        };
+        let missing = NamedAgentConfig {
+            command: vec!["/does/not/exist".into()],
+            ..Default::default()
+        };
+        agent.agents = [("other".into(), other), ("missing".into(), missing)].into();
+        // otherwise it would be the same one
+        agent.command.push("first".into());
+    })?;
+    test.keys("<space>iione<ret>").await;
+    test.wait_for("> one\n\nHello there\n\nBye").await;
+    test.wait_for_settings("Ask first").await;
+
+    // the other one starts with its own conversation and options, and the draft stays
+    test.keys("draft<esc><space>is").await;
+    test.keys("other<ret>").await;
+    assert!(test.is_writing());
+    assert_eq!(test.message(), "draft\n");
+    assert_eq!(transcript(&test.app).unwrap().text(), "\n");
+    test.wait_for_settings("Free").await;
+    test.keys("<esc>%ctwo<ret>").await;
+    test.wait_for("> two\n\nHello there\n\nBye").await;
+
+    // the one before is at the top
+    test.keys("<esc><space>is").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("<ret>").await;
+    test.wait_for("> one\n\nHello there\n\nBye").await;
+    test.wait_for_settings("Ask first").await;
+    test.complete("/agent ot").await;
+    test.keys("<ret><ret>").await;
+    test.wait_for("> two\n\nHello there\n\nBye").await;
+    assert_eq!(test.log().matches("session/new").count(), 2);
+
+    // nothing changes if it can't be started or is busy
+    test.keys("/agent missing<ret>").await;
+    assert!(test.status().contains("Unable to start `/does/not/exist`"));
+    test.wait_for("> two\n\nHello there\n\nBye").await;
+    test.keys("<esc>%cwork<ret>").await;
+    test.wait_for("… Work").await;
+    test.keys("<esc><space>is").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("other<ret>").await;
+    test.keys("<space>isclaude<ret>").await;
+    assert!(test.status().contains("still working"));
+    test.wait_for("… Work").await;
     test.quit().await
 }
 

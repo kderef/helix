@@ -15,7 +15,7 @@ mod threads;
 mod transcript;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     time::SystemTime,
 };
@@ -23,7 +23,11 @@ use std::{
 use helix_core::{line_ending::line_end_char_index, Rope, Selection, Transaction};
 use helix_loader::workspace_trust::TrustQuery;
 use helix_view::{
-    align_view, doc, doc_mut, document::Mode, editor::Action, input::KeyEvent, tree::DockKind,
+    align_view, doc, doc_mut,
+    document::Mode,
+    editor::{Action, NamedAgentConfig},
+    input::KeyEvent,
+    tree::DockKind,
     view_mut, Align, DocumentId, Editor, ViewId,
 };
 use serde::Deserialize;
@@ -50,14 +54,32 @@ const CLEAR_COMMAND: &str = "clear";
 /// The command that lists the earlier conversations.
 const RESUME_COMMAND: &str = "resume";
 
-/// How much of the title of a thread the statusline shows.
-const MAX_TITLE_CHARS: usize = 30;
+/// The command that goes to another agent.
+const SWITCH_COMMAND: &str = "agent";
 
-const INSTALL_HINT: &str = "npm install -g @agentclientprotocol/claude-agent-acp";
+/// How much of the title of a thread the statusline shows.
+const MAX_TITLE_CHARS: usize = 24;
+
 const TRUST_HINT: &str =
     "The agent runs what this workspace sets up for it, use :workspace-trust to allow that";
 const NO_THREADS: &str = "This agent can't open earlier threads";
-const LOGIN_HINT: &str = "Run `claude` in a terminal to log in, then start a new session.";
+
+/// How to install the agent with this name.
+fn install_hint(agent: &str) -> &'static str {
+    match agent {
+        "claude" => ". To install it: npm install -g @agentclientprotocol/claude-agent-acp",
+        "opencode" => ". To install it: npm install -g opencode-ai",
+        _ => "",
+    }
+}
+
+fn login_hint(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "Run `claude` in a terminal to log in, then start a new session.",
+        "opencode" => "Run `opencode auth login` in a terminal, then start a new session.",
+        _ => "Log in to the agent in a terminal, then start a new session.",
+    }
+}
 
 /// Opens the pane to write a message, or hides it. The agent goes on while it's hidden.
 pub fn toggle(compositor: &mut Compositor, editor: &mut Editor) {
@@ -94,7 +116,11 @@ pub fn hide(editor: &mut Editor) {
 /// Ends the agent and closes the pane.
 pub fn end(compositor: &mut Compositor, editor: &mut Editor) {
     if let Some(editor_view) = compositor.find::<EditorView>() {
-        editor_view.agent = Agent::default();
+        let selected = editor_view.agent.selected.take();
+        editor_view.agent = Agent {
+            selected,
+            ..Agent::default()
+        };
     }
     hide(editor);
 }
@@ -109,6 +135,71 @@ pub fn new_session(compositor: &mut Compositor, editor: &mut Editor) {
         return;
     }
     editor_view.agent.reset(editor);
+    focus(compositor, editor);
+}
+
+/// Opens a picker with the agents to switch to.
+pub fn pick_agent(compositor: &mut Compositor, editor: &mut Editor) {
+    let Some(editor_view) = compositor.find::<EditorView>() else {
+        return;
+    };
+    struct Data {
+        current: String,
+    }
+    let (agents, _) = editor.config().agent.all_agents();
+    let current = editor_view.agent.selected(editor);
+    let columns = [
+        PickerColumn::new("agent", |(name, _): &(String, String), data: &Data| {
+            let mark = if *name == data.current { " *" } else { "" };
+            format!("{name}{mark}").into()
+        }),
+        PickerColumn::new("command", |(_, command): &(String, String), _: &Data| {
+            command.as_str().into()
+        }),
+    ];
+    // the first one is the one to switch to, so that two keys go back and forth
+    let mut items: Vec<_> = agents
+        .into_iter()
+        .map(|(name, agent)| (name, agent.command.join(" ")))
+        .collect();
+    let previous = editor_view.agent.previous.clone();
+    items.sort_by_key(|(name, _)| (*name == current, Some(name) != previous.as_ref()));
+    let picker = Picker::new(columns, 0, items, Data { current }, |cx, (name, _), _| {
+        let name = name.clone();
+        cx.jobs
+            .after_event
+            .push(Box::new(move |editor, compositor| {
+                switch(compositor, editor, &name)
+            }));
+    });
+    compositor.push(Box::new(overlaid(picker)));
+}
+
+/// Goes to another agent. The conversation with the current one stays as it is until it's switched
+/// back.
+pub fn switch(compositor: &mut Compositor, editor: &mut Editor, name: &str) {
+    let Some(editor_view) = compositor.find::<EditorView>() else {
+        return;
+    };
+    let agent = &mut editor_view.agent;
+    agent.sync(editor);
+    if agent.selected(editor) != name {
+        // nobody would see what it asks
+        if agent.is_running() {
+            editor.set_error("The agent is still working, stop it first");
+            return;
+        }
+        let (old, previous) = (agent.selected(editor), agent.previous.clone());
+        agent.switch(editor, name);
+        if !agent.start(editor) {
+            // the error stays visible
+            agent.switch(editor, &old);
+            agent.previous = previous;
+            if agent.session.is_none() {
+                return;
+            }
+        }
+    }
     focus(compositor, editor);
 }
 
@@ -320,6 +411,10 @@ struct PendingPermission {
 /// A running agent.
 struct Session {
     client: Client,
+    /// The name in the configuration.
+    agent: String,
+    /// What to set in a new conversation.
+    defaults: BTreeMap<String, String>,
     requests: HashMap<u64, Request>,
     directory: PathBuf,
     /// What the agent calls itself.
@@ -348,11 +443,17 @@ struct Session {
 }
 
 impl Session {
-    fn start(editor: &Editor, thread: Option<Thread>) -> std::io::Result<Self> {
+    fn start(
+        agent: String,
+        config: NamedAgentConfig,
+        thread: Option<Thread>,
+    ) -> std::io::Result<Self> {
         let directory = helix_stdx::env::current_working_dir();
-        let client = Client::spawn(&editor.config().agent.command, &directory)?;
+        let client = Client::spawn(&config.command, &directory)?;
         let mut session = Self {
             client,
+            agent,
+            defaults: config.options,
             requests: HashMap::new(),
             directory,
             name: "Agent".into(),
@@ -440,7 +541,7 @@ impl Session {
         if short.len() < title.len() {
             short.push('…');
         }
-        format!("{short} | {state}")
+        format!("{}: {short} | {state}", self.name)
     }
 
     /// The settings that matter most and how full the context is, for the statusline of the message.
@@ -500,7 +601,18 @@ struct Panes {
     prompt: (ViewId, DocumentId),
 }
 
+/// The conversation with an agent while another one is used.
+struct Parked {
+    session: Option<Session>,
+    transcript: Transcript,
+}
+
 pub struct Agent {
+    /// The name of the agent if it was switched.
+    selected: Option<String>,
+    /// The one before that.
+    previous: Option<String>,
+    parked: HashMap<String, Parked>,
     /// Not there before the agent is started, and after it ended.
     session: Option<Session>,
     /// The earlier conversation to open when the agent is started.
@@ -519,6 +631,9 @@ pub struct Agent {
 impl Default for Agent {
     fn default() -> Self {
         Self {
+            selected: None,
+            previous: None,
+            parked: HashMap::new(),
             session: None,
             next_thread: None,
             transcript: Transcript::default(),
@@ -531,6 +646,31 @@ impl Default for Agent {
 }
 
 impl Agent {
+    /// The name of the agent that is used.
+    fn selected(&self, editor: &Editor) -> String {
+        // it stays the same when the configuration changes
+        let running = self.session.as_ref().map(|session| &session.agent);
+        let selected = running.or(self.selected.as_ref());
+        selected.map_or_else(|| editor.config().agent.all_agents().1, String::clone)
+    }
+
+    fn switch(&mut self, editor: &mut Editor, name: &str) {
+        let current = self.selected(editor);
+        let parked = Parked {
+            session: self.session.take(),
+            transcript: std::mem::take(&mut self.transcript),
+        };
+        // the other conversation gets new documents
+        self.reset(editor);
+        self.parked.insert(current.clone(), parked);
+        if let Some(parked) = self.parked.remove(name) {
+            self.session = parked.session;
+            self.transcript = parked.transcript;
+        }
+        self.previous = Some(current);
+        self.selected = Some(name.into());
+    }
+
     /// Starts the agent if it doesn't run. Returns whether it runs.
     fn start(&mut self, editor: &mut Editor) -> bool {
         self.sync(editor);
@@ -541,7 +681,14 @@ impl Agent {
                 editor.set_error(TRUST_HINT);
                 return false;
             }
-            match Session::start(editor, self.next_thread.take()) {
+            let name = self.selected(editor);
+            let config = editor.config().agent.all_agents().0.remove(&name);
+            let Some(config) = config else {
+                editor.set_error(format!("There is no agent `{name}` in the configuration"));
+                return false;
+            };
+            let command = config.command.join(" ");
+            match Session::start(name.clone(), config, self.next_thread.take()) {
                 Ok(session) => {
                     if !self.transcript.is_empty() {
                         self.transcript.push_notice(
@@ -551,9 +698,9 @@ impl Agent {
                     self.session = Some(session);
                 }
                 Err(err) => {
-                    let command = editor.config().agent.command.join(" ");
                     editor.set_error(format!(
-                        "Unable to start `{command}`: {err}. To install it: {INSTALL_HINT}"
+                        "Unable to start `{command}`: {err}{}",
+                        install_hint(&name)
                     ));
                     return false;
                 }
@@ -828,7 +975,7 @@ impl Agent {
             (Request::LoadSession(thread), Err(err)) => {
                 let mut text = format!("Unable to open “{}”: {err}", thread.title());
                 if err.code == client::AUTH_REQUIRED {
-                    text = format!("{text}\n{LOGIN_HINT}");
+                    text = format!("{text}\n{}", login_hint(&session.agent));
                 }
                 self.fail(editor, text);
             }
@@ -876,7 +1023,7 @@ impl Agent {
                 };
                 session.id = Some(new.session_id);
                 session.options = new.config_options.unwrap_or_default();
-                for (option, value) in &editor.config().agent.options {
+                for (option, value) in &session.defaults.clone() {
                     session.set_option(option, value, false);
                 }
                 if let Some(content) = session.unsent.take() {
@@ -886,7 +1033,7 @@ impl Agent {
             (Request::Initialize | Request::NewSession, Err(err)) => {
                 let mut text = format!("Unable to start a session: {err}");
                 if err.code == client::AUTH_REQUIRED {
-                    text = format!("{text}\n{LOGIN_HINT}");
+                    text = format!("{text}\n{}", login_hint(&session.agent));
                 }
                 self.fail(editor, text);
             }
@@ -908,7 +1055,7 @@ impl Agent {
                     Err(err) => {
                         let mut text = err.to_string();
                         if err.code == client::AUTH_REQUIRED {
-                            text = format!("{text}\n{LOGIN_HINT}");
+                            text = format!("{text}\n{}", login_hint(&session.agent));
                         }
                         self.transcript.push_error(text);
                     }
@@ -1089,6 +1236,18 @@ impl Agent {
         }
         if name == RESUME_COMMAND && value.is_empty() {
             job::dispatch_blocking(|editor, compositor| pick_thread(compositor, editor));
+            return true;
+        }
+        if name == SWITCH_COMMAND {
+            let agents = editor.config().agent.all_agents().0;
+            if !value.is_empty() && !agents.contains_key(value) {
+                return false;
+            }
+            let value = value.to_string();
+            job::dispatch_blocking(move |editor, compositor| match value.as_str() {
+                "" => pick_agent(compositor, editor),
+                name => switch(compositor, editor, name),
+            });
             return true;
         }
         let options = self.session.as_ref().map(|session| &session.options);

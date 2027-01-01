@@ -1,6 +1,6 @@
 ## Agent
 
-The agent is a pane beside the editor to talk to a coding agent, over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Only Claude was tried so far.
+The agent is a pane beside the editor to talk to a coding agent, over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Claude and [opencode](https://opencode.ai) were tried so far, and you can [switch between them](#switching-agents).
 
 ### Setup
 
@@ -64,6 +64,27 @@ The threads of the current directory come first, and then those of all other pro
 
 A thread keeps its own mode, and `options` from the configuration aren't applied to it. The statusline shows which mode that is.
 
+### Switching agents
+
+`Space-i` `s` lists the agents, with the one that was used before at the top. So `Space-i` `s` `Enter` goes back and forth. `/agent opencode` in the message does the same.
+
+Each agent keeps its own conversation, settings and [threads](#threads) while another one is used, until Helix is closed or `:q!` ends them. They don't see each other's conversations. The message that is being written stays. An agent that is working has to finish or be stopped first.
+
+Helix knows `claude` and `opencode`. For opencode, install it with `npm install -g opencode-ai` or as [its website](https://opencode.ai/docs) says, and log in with `opencode auth login`. What opencode asks permission for is set in its own configuration.
+
+`command` in the [`[editor.agent]`](./editor.md#editoragent-section) section is the agent to start with. Other agents and options for each of them can be added there:
+
+```toml
+[editor.agent]
+command = ["claude-agent-acp"]
+
+[editor.agent.agents.opencode]
+options = { mode = "plan" }
+
+[editor.agent.agents.another]
+command = ["another-agent", "--acp"]
+```
+
 ### Keys
 
 | Key                | Description                                                         | Command             |
@@ -76,6 +97,7 @@ A thread keeps its own mode, and `options` from the configuration aren't applied
 | `Space-i` `n`      | Start a new conversation                                            | `agent_new_session` |
 | `Shift-Tab` in the message | Go to the next mode                                         |                     |
 | `Space-i` `t`      | Search earlier threads and continue one                             | `agent_threads`     |
+| `Space-i` `s`      | Switch to another agent, or back                                    | `agent_switch`      |
 | `Ctrl-w` `i`       | Write a message, opening the pane if needed                         | `focus_agent`       |
 
 `:q`, `Ctrl-w` `q` and `Space-i` `i` hide the pane. `:q!` ends the agent and the conversation, as does quitting Helix.

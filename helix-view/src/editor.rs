@@ -372,6 +372,8 @@ pub struct AgentConfig {
     pub command: Vec<String>,
     /// Options to set in each new session, by their ids, like `mode` or `model`.
     pub options: BTreeMap<String, String>,
+    /// More agents to switch to, by their names. `claude` and `opencode` are always there.
+    pub agents: BTreeMap<String, NamedAgentConfig>,
     /// Whether Enter sends the message in insert mode. If not, it starts a new line, and the
     /// message is sent in normal mode. Defaults to true.
     pub enter_sends: bool,
@@ -385,8 +387,70 @@ impl Default for AgentConfig {
             prompt_height: 8,
             command: vec!["claude-agent-acp".into()],
             options: BTreeMap::new(),
+            agents: BTreeMap::new(),
             enter_sends: true,
         }
+    }
+}
+
+/// An agent that can be switched to.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct NamedAgentConfig {
+    /// Can be left out for the agents that Helix knows.
+    pub command: Vec<String>,
+    pub options: BTreeMap<String, String>,
+}
+
+impl AgentConfig {
+    /// All agents by their names, and the name of the one to start with, which is `command`.
+    pub fn all_agents(&self) -> (BTreeMap<String, NamedAgentConfig>, String) {
+        let known = [
+            ("claude", &["claude-agent-acp"][..]),
+            ("opencode", &["opencode", "acp"]),
+        ];
+        let mut agents: BTreeMap<String, NamedAgentConfig> = known
+            .into_iter()
+            .map(|(name, command)| {
+                let agent = NamedAgentConfig {
+                    command: command.iter().map(|arg| arg.to_string()).collect(),
+                    options: BTreeMap::new(),
+                };
+                (name.into(), agent)
+            })
+            .collect();
+        for (name, config) in &self.agents {
+            let agent = agents.entry(name.clone()).or_default();
+            if !config.command.is_empty() {
+                agent.command = config.command.clone();
+            }
+            agent.options = config.options.clone();
+        }
+        agents.retain(|_, agent| !agent.command.is_empty());
+
+        let program = |command: &[String]| {
+            let program = command.first().map(std::path::Path::new);
+            let name = program.and_then(|program| program.file_stem());
+            name.map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        };
+        let same = agents
+            .iter()
+            .find(|(_, agent)| agent.command == self.command)
+            // it's the same one if only its path or arguments are different
+            .or_else(|| {
+                agents.iter().find(|(name, agent)| {
+                    !self.agents.contains_key(*name)
+                        && program(&agent.command) == program(&self.command)
+                })
+            });
+        let name = same.map_or_else(|| program(&self.command), |(name, _)| name.clone());
+        let agent = agents.entry(name.clone()).or_default();
+        agent.command = self.command.clone();
+        for (option, value) in &self.options {
+            let options = &mut agent.options;
+            options.entry(option.clone()).or_insert(value.clone());
+        }
+        (agents, name)
     }
 }
 
@@ -2981,5 +3045,61 @@ impl CursorCache {
 
     pub fn reset(&self) {
         self.0.set(None)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn agents() {
+        let parse = |text| {
+            let config: AgentConfig = toml::from_str(text).unwrap();
+            let (agents, name) = config.all_agents();
+            let agents = agents.into_iter().map(|(name, agent)| {
+                let options = agent.options.into_iter();
+                let options: Vec<_> = options
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect();
+                format!("{name}: {} {}", agent.command.join(" "), options.join(" "))
+            });
+            (agents.collect::<Vec<_>>(), name)
+        };
+        let claude = "claude: claude-agent-acp ".to_string();
+        let opencode = "opencode: opencode acp ".to_string();
+        assert_eq!(
+            parse(""),
+            (vec![claude.clone(), opencode.clone()], "claude".into())
+        );
+        // the options are only for the agent that they are set for
+        assert_eq!(
+            parse("command = ['/bin/opencode', 'acp', '--pure']\noptions = { mode = 'plan' }"),
+            (
+                vec![
+                    claude.clone(),
+                    "opencode: /bin/opencode acp --pure mode=plan".into()
+                ],
+                "opencode".into()
+            )
+        );
+        assert_eq!(
+            parse("[agents.claude]\noptions = { mode = 'plan' }\n[agents.x]\ncommand = ['y']"),
+            (
+                vec![
+                    "claude: claude-agent-acp mode=plan".into(),
+                    opencode.clone(),
+                    "x: y ".into()
+                ],
+                "claude".into()
+            )
+        );
+        assert_eq!(
+            parse("command = ['gemini', '--acp']"),
+            (
+                vec![claude, "gemini: gemini --acp ".into(), opencode],
+                "gemini".into()
+            )
+        );
     }
 }

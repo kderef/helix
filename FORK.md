@@ -30,7 +30,8 @@
   - [ ] Search what was said in the threads, not only their titles (idea, `_session/read` of Claude's adapter can read one without opening it)
   - [ ] Delete and rename threads from the menu (idea), work on several threads at once (idea)
   - [ ] Queue messages while the agent works (idea)
-  - [ ] Other agents (idea, `command` can already be set, but nothing else was tried)
+  - [x] Switch between agents (`space i s` or `/agent`), opencode was tried with a stand-in model
+  - [ ] Switch while an agent works, and say when it's done (idea)
 
 ## Notes
 ### File tree pane
@@ -75,6 +76,7 @@ Limits: copies and moves are only recognized for lines yanked or deleted in the 
 - Completion uses the normal completion menu with a provider of its own (`CompletionProvider::Agent`), and no other provider in the message. Its lists count as incomplete, so they are made again with every key. Helix handles `/clear` and the commands named like a setting itself (`Agent::run_command`), and sends everything else, also values that it doesn't know like `/model opus[1m]`.
 - Claude's adapter sends the output of commands like `/context` twice, so a message that is the same as the one before it isn't shown.
 - Helix stores no threads itself: the menu is `session/list` and opening one is `session/load`, which sends the whole conversation again. Each opened thread gets a new agent process, so nothing of the one before can get mixed in.
+- `AgentConfig::all_agents` merges the known agents with the configured ones. `command` and `options` belong to the one to start with. While another agent is used, the process and the conversation of the first one are kept in `Agent::parked`, and what it sends is only read after switching back.
 - The popup for permission only opens with a key and has no default, so that typing can't allow anything.
 - Trying it without an account: point `ANTHROPIC_BASE_URL` at a small server that streams canned answers of the Messages API. The adapter and Claude Code are the real ones then, only the model isn't.
 - Not done: images, questions with a form (`elicitation`), MCP servers from Helix, paths with spaces in mentions.

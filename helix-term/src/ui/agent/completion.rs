@@ -17,7 +17,7 @@ use nucleo::{
     Matcher,
 };
 
-use super::{protocol::Command, Agent, CLEAR_COMMAND, RESUME_COMMAND};
+use super::{protocol::Command, Agent, CLEAR_COMMAND, RESUME_COMMAND, SWITCH_COMMAND};
 use crate::{
     handlers::completion::{
         local_completion_transaction, CompletionItem, CompletionItems, CompletionResponse,
@@ -199,11 +199,9 @@ fn command_item(command: &Command) -> Item {
 
 impl Agent {
     fn commands(&self) -> Vec<Item> {
-        let Some(session) = &self.session else {
-            return Vec::new();
-        };
-        let mut items: Vec<_> = session
-            .options
+        let session = self.session.as_ref();
+        let options = session.map_or(&[][..], |session| &session.options);
+        let mut items: Vec<_> = options
             .iter()
             .map(|option| {
                 let current = option.current().map_or("unknown", |choice| &choice.name);
@@ -225,7 +223,12 @@ impl Agent {
             kind: "command",
             documentation: Some("Search earlier threads and continue one".into()),
         });
-        for command in &session.commands {
+        items.push(Item {
+            text: SWITCH_COMMAND.into(),
+            kind: "command",
+            documentation: Some("Switch to another agent, or back".into()),
+        });
+        for command in session.map_or(&[][..], |session| &session.commands) {
             if !items.iter().any(|item| item.text == command.name) {
                 items.push(command_item(command));
             }
@@ -233,7 +236,17 @@ impl Agent {
         items
     }
 
-    fn values(&self, command: &str) -> Vec<Item> {
+    fn values(&self, editor: &Editor, command: &str) -> Vec<Item> {
+        if command == SWITCH_COMMAND {
+            let current = self.selected(editor);
+            let agents = editor.config().agent.all_agents().0.into_iter();
+            let items = agents.map(|(name, agent)| Item {
+                kind: if name == current { "current" } else { "value" },
+                documentation: Some(format!("`{}`", agent.command.join(" "))),
+                text: name,
+            });
+            return items.collect();
+        }
         let options = self.session.as_ref().map(|session| &session.options);
         let option = options.and_then(|options| options.iter().find(|option| option.id == command));
         let Some(option) = option else {
@@ -269,7 +282,7 @@ impl Agent {
         let is_in = |items: Vec<Item>, typed: &str| items.iter().any(|item| item.text == typed);
         match self.query(editor) {
             Some(Query::Command(name)) => is_in(self.commands(), &name),
-            Some(Query::Value { command, value }) => is_in(self.values(&command), &value),
+            Some(Query::Value { command, value }) => is_in(self.values(editor, &command), &value),
             Some(Query::File(path)) => !path.is_empty() && Path::new(&path).exists(),
             None => true,
         }
@@ -294,7 +307,7 @@ impl Agent {
         let items = match &query {
             Query::Command(_) => self.commands(),
             Query::Value { command, value } => {
-                let values = self.values(command);
+                let values = self.values(editor, command);
                 // nothing is left to complete
                 if values.iter().any(|item| item.text == *value) {
                     return None;
