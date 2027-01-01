@@ -11,6 +11,7 @@ pub(crate) mod completion;
 mod message;
 mod permission;
 mod protocol;
+mod threads;
 mod transcript;
 
 use std::{
@@ -41,14 +42,21 @@ use permission::Permission;
 use protocol::{
     Command, ConfigChoice, ConfigOption, NewSession, PermissionRequest, SessionUpdate, Update,
 };
+use threads::{Thread, ThreadInjector, ThreadList};
 use transcript::Transcript;
 
 /// The command that starts a new conversation.
 const CLEAR_COMMAND: &str = "clear";
+/// The command that lists the earlier conversations.
+const RESUME_COMMAND: &str = "resume";
+
+/// How much of the title of a thread the statusline shows.
+const MAX_TITLE_CHARS: usize = 30;
 
 const INSTALL_HINT: &str = "npm install -g @agentclientprotocol/claude-agent-acp";
 const TRUST_HINT: &str =
     "The agent runs what this workspace sets up for it, use :workspace-trust to allow that";
+const NO_THREADS: &str = "This agent can't open earlier threads";
 const LOGIN_HINT: &str = "Run `claude` in a terminal to log in, then start a new session.";
 
 /// Opens the pane to write a message, or hides it. The agent goes on while it's hidden.
@@ -101,6 +109,66 @@ pub fn new_session(compositor: &mut Compositor, editor: &mut Editor) {
         return;
     }
     editor_view.agent.reset(editor);
+    focus(compositor, editor);
+}
+
+/// Opens a picker with the conversations that the agent has stored. This starts the agent if needed,
+/// as only it knows them.
+pub fn pick_thread(compositor: &mut Compositor, editor: &mut Editor) {
+    let Some(editor_view) = compositor.find::<EditorView>() else {
+        return;
+    };
+    let agent = &mut editor_view.agent;
+    if !agent.start(editor) {
+        return;
+    }
+    let Some(session) = &mut agent.session else {
+        return;
+    };
+    if session.is_initialized && !session.can_load {
+        editor.set_error(NO_THREADS);
+        return;
+    }
+    let (picker, injector) = threads::picker(session.id.clone());
+    session.list_threads(injector);
+    compositor.push(Box::new(overlaid(picker)));
+}
+
+/// Shows an earlier conversation, which can be continued. If it's from another project, this goes to
+/// its directory.
+pub fn open_thread(compositor: &mut Compositor, editor: &mut Editor, thread: Thread) {
+    let Some(editor_view) = compositor.find::<EditorView>() else {
+        return;
+    };
+    let agent = &mut editor_view.agent;
+    let session = agent.session.as_ref();
+    if session.is_some_and(|session| session.id.as_ref() == Some(&thread.id)) {
+        focus(compositor, editor);
+        return;
+    }
+    if agent.is_running() {
+        editor.set_error("The agent is still working, stop it first");
+        return;
+    }
+    let directory = helix_stdx::env::current_working_dir();
+    if thread.cwd != directory {
+        let workspace = helix_loader::find_workspace_in(&thread.cwd).0;
+        let trust = editor.workspace_trust.query(&workspace, TrustQuery::Agent);
+        let shown = thread.cwd.display();
+        if thread.cwd.is_dir() && !trust.is_trusted() {
+            editor.set_error(format!(
+                "{shown} isn't trusted, go there with :cd and use :workspace-trust"
+            ));
+            return;
+        }
+        if let Err(err) = editor.set_cwd(&thread.cwd) {
+            editor.set_error(format!("Unable to go to {shown}: {err}"));
+            return;
+        }
+        editor.set_status(format!("The working directory is now {shown}"));
+    }
+    agent.reset(editor);
+    agent.next_thread = Some(thread);
     focus(compositor, editor);
 }
 
@@ -233,8 +301,14 @@ pub fn pick_option(compositor: &mut Compositor, editor: &mut Editor, id: Option<
 enum Request {
     Initialize,
     NewSession,
+    LoadSession(Thread),
+    ListSessions,
     Prompt,
-    SetOption(String),
+    SetOption {
+        id: String,
+        /// Not if it comes from the configuration.
+        is_from_user: bool,
+    },
 }
 
 struct PendingPermission {
@@ -250,6 +324,16 @@ struct Session {
     directory: PathBuf,
     /// What the agent calls itself.
     name: String,
+    is_initialized: bool,
+    /// Whether it can list and load earlier conversations.
+    can_load: bool,
+    /// The earlier conversation to open as soon as the agent is ready.
+    thread: Option<Thread>,
+    /// The earlier conversation that the agent is sending.
+    loading: Option<String>,
+    title: Option<String>,
+    /// The picker that waits for the threads, and those that it gets.
+    thread_list: Option<(ThreadInjector, Vec<Thread>)>,
     /// Not there until the agent is ready.
     id: Option<String>,
     options: Vec<ConfigOption>,
@@ -264,7 +348,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(editor: &Editor) -> std::io::Result<Self> {
+    fn start(editor: &Editor, thread: Option<Thread>) -> std::io::Result<Self> {
         let directory = helix_stdx::env::current_working_dir();
         let client = Client::spawn(&editor.config().agent.command, &directory)?;
         let mut session = Self {
@@ -272,6 +356,12 @@ impl Session {
             requests: HashMap::new(),
             directory,
             name: "Agent".into(),
+            is_initialized: false,
+            can_load: false,
+            title: thread.as_ref().map(Thread::title),
+            thread,
+            loading: None,
+            thread_list: None,
             id: None,
             options: Vec::new(),
             commands: Vec::new(),
@@ -309,9 +399,24 @@ impl Session {
         }
     }
 
-    fn set_option(&mut self, option: &str, value: &str) {
+    fn is_loading(&self) -> bool {
+        self.thread.is_some() || self.loading.is_some()
+    }
+
+    fn list_threads(&mut self, injector: ThreadInjector) {
+        self.thread_list = Some((injector, Vec::new()));
+        // otherwise this is done later
+        if self.can_load {
+            self.request(Request::ListSessions, "session/list", json!({}));
+        }
+    }
+
+    fn set_option(&mut self, option: &str, value: &str, is_from_user: bool) {
         let params = json!({ "sessionId": self.id, "configId": option, "value": value });
-        let request = Request::SetOption(option.into());
+        let request = Request::SetOption {
+            id: option.into(),
+            is_from_user,
+        };
         self.request(request, "session/set_config_option", params);
     }
 
@@ -321,12 +426,21 @@ impl Session {
             "asks for permission, Enter in normal mode answers"
         } else if self.is_running {
             "working, Ctrl-c stops"
+        } else if self.is_loading() {
+            "loading"
         } else if self.id.is_none() {
             "starting"
         } else {
             "/ for commands and settings, @ for files"
         };
-        format!("{} | {state}", self.name)
+        let Some(title) = &self.title else {
+            return format!("{} | {state}", self.name);
+        };
+        let mut short: String = title.chars().take(MAX_TITLE_CHARS).collect();
+        if short.len() < title.len() {
+            short.push('…');
+        }
+        format!("{short} | {state}")
     }
 
     /// The settings that matter most and how full the context is, for the statusline of the message.
@@ -389,6 +503,8 @@ struct Panes {
 pub struct Agent {
     /// Not there before the agent is started, and after it ended.
     session: Option<Session>,
+    /// The earlier conversation to open when the agent is started.
+    next_thread: Option<Thread>,
     transcript: Transcript,
     /// Not there while the pane is hidden.
     panes: Option<Panes>,
@@ -404,6 +520,7 @@ impl Default for Agent {
     fn default() -> Self {
         Self {
             session: None,
+            next_thread: None,
             transcript: Transcript::default(),
             panes: None,
             draft: Rope::from("\n"),
@@ -414,21 +531,21 @@ impl Default for Agent {
 }
 
 impl Agent {
-    /// Shows the pane, and starts the agent if it doesn't run.
-    fn open(&mut self, editor: &mut Editor) -> Option<Panes> {
+    /// Starts the agent if it doesn't run. Returns whether it runs.
+    fn start(&mut self, editor: &mut Editor) -> bool {
         self.sync(editor);
         if self.session.is_none() {
             // Projects can have hooks that the agent runs.
             let trust = editor.workspace_trust.query_current(TrustQuery::Agent);
             if !trust.is_trusted() {
                 editor.set_error(TRUST_HINT);
-                return None;
+                return false;
             }
-            match Session::start(editor) {
+            match Session::start(editor, self.next_thread.take()) {
                 Ok(session) => {
                     if !self.transcript.is_empty() {
                         self.transcript.push_notice(
-                            "This is a new conversation, the agent doesn't know what is above.",
+                            "This is a new conversation, the agent doesn't know what is above. Space i t opens earlier ones.",
                         );
                     }
                     self.session = Some(session);
@@ -438,9 +555,17 @@ impl Agent {
                     editor.set_error(format!(
                         "Unable to start `{command}`: {err}. To install it: {INSTALL_HINT}"
                     ));
-                    return None;
+                    return false;
                 }
             }
+        }
+        true
+    }
+
+    /// Shows the pane, and starts the agent if it doesn't run.
+    fn open(&mut self, editor: &mut Editor) -> Option<Panes> {
+        if !self.start(editor) {
+            return None;
         }
         if self.panes.is_none() {
             let [transcript, prompt] = editor.open_agent_panes("Agent".into(), self.draft.clone());
@@ -595,7 +720,8 @@ impl Agent {
                 }
                 match SessionUpdate::deserialize(params) {
                     Ok(update) => {
-                        if session.id.as_ref() == Some(&update.session_id) {
+                        let id = Some(&update.session_id);
+                        if session.id.as_ref() == id || session.loading.as_ref() == id {
                             self.handle_update(editor, update.update);
                         }
                     }
@@ -669,8 +795,76 @@ impl Agent {
                 if let Some(name) = name {
                     session.name = name.into();
                 }
-                let params = json!({ "cwd": session.directory, "mcpServers": [] });
-                session.request(Request::NewSession, "session/new", params);
+                session.is_initialized = true;
+                let capabilities = &result["agentCapabilities"];
+                let can_list = capabilities["sessionCapabilities"]["list"].is_object();
+                session.can_load = can_list && capabilities["loadSession"] == true;
+                if let Some((injector, _)) = session.thread_list.take() {
+                    if session.can_load {
+                        session.list_threads(injector);
+                    } else {
+                        editor.set_error(NO_THREADS);
+                    }
+                }
+                let mut params = json!({ "cwd": session.directory, "mcpServers": [] });
+                match session.thread.take() {
+                    Some(thread) => {
+                        params["sessionId"] = thread.id.as_str().into();
+                        session.loading = Some(thread.id.clone());
+                        session.request(Request::LoadSession(thread), "session/load", params);
+                    }
+                    None => session.request(Request::NewSession, "session/new", params),
+                }
+            }
+            (Request::LoadSession(thread), Ok(mut result)) => {
+                session.loading = None;
+                session.id = Some(thread.id);
+                if let Ok(options) = Vec::deserialize(result["configOptions"].take()) {
+                    session.options = options;
+                }
+                // what was going on when it ended doesn't anymore
+                self.transcript.end_turn();
+            }
+            (Request::LoadSession(thread), Err(err)) => {
+                let mut text = format!("Unable to open “{}”: {err}", thread.title());
+                if err.code == client::AUTH_REQUIRED {
+                    text = format!("{text}\n{LOGIN_HINT}");
+                }
+                self.fail(editor, text);
+            }
+            (Request::ListSessions, Ok(result)) => {
+                let Some((_, threads)) = &mut session.thread_list else {
+                    return;
+                };
+                let list = match ThreadList::deserialize(result) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        editor.set_error(format!("Unable to list the threads: {err}"));
+                        return;
+                    }
+                };
+                let is_empty = list.sessions.is_empty();
+                threads.extend(list.sessions);
+                if let Some(cursor) = list.next_cursor.filter(|_| !is_empty) {
+                    let params = json!({ "cursor": cursor });
+                    session.request(Request::ListSessions, "session/list", params);
+                    return;
+                }
+                let Some((injector, mut threads)) = session.thread_list.take() else {
+                    return;
+                };
+                if threads.is_empty() {
+                    editor.set_status("There are no earlier threads");
+                }
+                threads::sort(&mut threads, &session.directory);
+                for thread in threads {
+                    // it's fine if the picker was closed
+                    let _ = injector.push(thread);
+                }
+            }
+            (Request::ListSessions, Err(err)) => {
+                session.thread_list = None;
+                editor.set_error(format!("Unable to list the threads: {err}"));
             }
             (Request::NewSession, Ok(result)) => {
                 let new = match NewSession::deserialize(result) {
@@ -683,7 +877,7 @@ impl Agent {
                 session.id = Some(new.session_id);
                 session.options = new.config_options.unwrap_or_default();
                 for (option, value) in &editor.config().agent.options {
-                    session.set_option(option, value);
+                    session.set_option(option, value, false);
                 }
                 if let Some(content) = session.unsent.take() {
                     session.prompt(content);
@@ -724,16 +918,19 @@ impl Agent {
                 }
                 self.reload_documents(editor);
             }
-            (Request::SetOption(id), Ok(mut result)) => {
+            (Request::SetOption { id, is_from_user }, Ok(mut result)) => {
                 if let Ok(options) = Vec::deserialize(result["configOptions"].take()) {
                     session.options = options;
+                }
+                if !is_from_user {
+                    return;
                 }
                 let option = session.options.iter().find(|option| option.id == id);
                 if let Some((option, choice)) = option.and_then(|o| Some((o, o.current()?))) {
                     editor.set_status(format!("{}: {}", option.name, choice.name));
                 }
             }
-            (Request::SetOption(option), Err(err)) => {
+            (Request::SetOption { id: option, .. }, Err(err)) => {
                 editor.set_error(format!("Unable to set {option}: {err}"));
             }
         }
@@ -751,6 +948,22 @@ impl Agent {
             return;
         };
         match update {
+            Update::UserMessageChunk {
+                content,
+                message_id,
+            } => {
+                let text = content.into_text();
+                // the text of mentioned lines, which comes after the message
+                if session.loading.is_some() && !text.trim_start().starts_with("<context ref=") {
+                    let text = message::shorten_mentions(&text, &session.directory);
+                    self.transcript.push_user_chunk(text, message_id);
+                }
+            }
+            Update::SessionInfoUpdate { title } => {
+                if title.is_some() {
+                    session.title = title;
+                }
+            }
             Update::AgentMessageChunk {
                 content,
                 message_id,
@@ -760,7 +973,8 @@ impl Agent {
                 message_id,
             } => self.transcript.push_thought(content, message_id),
             Update::ToolCall(tool) | Update::ToolCallUpdate(tool) => {
-                if self.transcript.update_tool(tool) {
+                let is_new = session.loading.is_none();
+                if self.transcript.update_tool(tool) && is_new {
                     self.reload_documents(editor);
                 }
             }
@@ -819,6 +1033,10 @@ impl Agent {
                 editor.set_error("The agent is still working, Ctrl-c stops it");
                 return;
             }
+            if session.is_loading() {
+                editor.set_error("The thread is still loading");
+                return;
+            }
         } else if self.open(editor).is_none() {
             return;
         }
@@ -867,6 +1085,10 @@ impl Agent {
         let value = value.trim();
         if name == CLEAR_COMMAND && value.is_empty() {
             job::dispatch_blocking(|editor, compositor| new_session(compositor, editor));
+            return true;
+        }
+        if name == RESUME_COMMAND && value.is_empty() {
+            job::dispatch_blocking(|editor, compositor| pick_thread(compositor, editor));
             return true;
         }
         let options = self.session.as_ref().map(|session| &session.options);
@@ -948,7 +1170,7 @@ impl Agent {
 
     fn set_option(&mut self, editor: &mut Editor, option: &str, value: &str) {
         match &mut self.session {
-            Some(session) if session.id.is_some() => session.set_option(option, value),
+            Some(session) if session.id.is_some() => session.set_option(option, value, true),
             _ => editor.set_error("The agent isn't ready"),
         }
     }

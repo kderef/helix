@@ -36,7 +36,7 @@ struct Tool {
 
 #[derive(Debug)]
 enum Content {
-    User(String),
+    User { id: Option<String>, text: String },
     Message { id: Option<String>, text: String },
     Thought { id: Option<String>, text: String },
     Tool(Tool),
@@ -202,7 +202,7 @@ impl Tool {
 impl Content {
     fn render(&self) -> String {
         let text = match self {
-            Self::User(text) => {
+            Self::User { text, .. } => {
                 let lines = text.trim().lines();
                 lines.fold(String::new(), |all, line| all + "> " + line + "\n")
             }
@@ -249,7 +249,24 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: String) {
-        self.push(Content::User(text));
+        self.push(Content::User { id: None, text });
+    }
+
+    /// Adds to a message of the user from an earlier conversation, or starts a new one.
+    pub fn push_user_chunk(&mut self, chunk: String, message: Option<String>) {
+        if let Some(entry) = self.entries.last_mut() {
+            if let Content::User { id, text } = &mut entry.content {
+                if *id == message {
+                    text.push_str(&chunk);
+                    entry.is_changed = true;
+                    return;
+                }
+            }
+        }
+        self.push(Content::User {
+            id: message,
+            text: chunk,
+        });
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>) {
@@ -343,7 +360,7 @@ impl Transcript {
             .entries
             .iter_mut()
             .rev()
-            .take_while(|entry| !matches!(entry.content, Content::User(_)));
+            .take_while(|entry| !matches!(entry.content, Content::User { .. }));
         for entry in turn {
             if let Content::Plan(old) = &mut entry.content {
                 *old = plan;

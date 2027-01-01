@@ -449,6 +449,54 @@ async fn completion() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn threads() -> anyhow::Result<()> {
+    let listed = |test: &Test| test.log().matches(r#""method":"session/list""#).count();
+    let mut test = Test::new(|_| ())?;
+    // nothing else has to be open for this
+    test.keys("<space>it").await;
+    assert!(transcript(&test.app).is_none());
+    test.wait("list", |test| listed(test) == 2).await;
+    test.keys("parser").await;
+    // the picker fills up in the background
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("<ret>").await;
+    assert!(test.is_writing());
+
+    // it has to be complete before it goes on
+    test.keys("more<ret>").await;
+    assert_eq!(test.message(), "more\n");
+    test.wait_for("> @tests/agent.rs is slow\n\nI see\n\n- Work")
+        .await;
+    test.wait_for_state("Fix the parser | / for").await;
+    test.wait_for_settings("Free").await;
+    test.keys("<ret>").await;
+    test.wait_for("- Work\n\n> more\n\nHello there\n\nBye")
+        .await;
+    assert!(test
+        .log()
+        .contains(r#""text":"more","type":"text"}],"sessionId":"new""#));
+
+    // picking it again keeps it, the draft stays, and other projects have to exist
+    test.keys("draft/").await;
+    test.keys("<esc>%c/resume<ret>").await;
+    test.wait("list", |test| listed(test) == 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("parser<ret>").await;
+    test.wait_for("Bye").await;
+    for (name, error) in [("Elsewhere", "Unable to go to"), ("Broken", "its pane")] {
+        let count = listed(&test);
+        test.keys("<esc>%cdraft<esc><space>it").await;
+        test.wait("list", |test| listed(test) == count + 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        test.keys(&format!("{name}<ret>")).await;
+        test.wait(error, |test| test.status().contains(error)).await;
+        assert_eq!(test.message(), "draft\n");
+    }
+    test.wait_for("Unable to open “Broken”: Not found").await;
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn layout() -> anyhow::Result<()> {
     for position in [AgentPosition::Left, AgentPosition::Right] {
         let mut test = Test::new(|config| {

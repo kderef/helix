@@ -419,6 +419,7 @@ impl MappableCommand {
         agent_options, "Open picker for the agent's mode, model and other options",
         agent_stop, "Stop what the agent does",
         agent_new_session, "Start a new conversation with the agent",
+        agent_threads, "Search earlier threads with the agent and continue one",
         code_action, "Perform code action",
         buffer_picker, "Open buffer picker",
         jumplist_picker, "Open jumplist picker",
@@ -3351,6 +3352,12 @@ fn agent_options(cx: &mut Context) {
 fn agent_stop(cx: &mut Context) {
     cx.callback.push(Box::new(|compositor, cx| {
         ui::agent::stop(compositor, cx.editor)
+    }));
+}
+
+fn agent_threads(cx: &mut Context) {
+    cx.callback.push(Box::new(|compositor, cx| {
+        ui::agent::pick_thread(compositor, cx.editor)
     }));
 }
 

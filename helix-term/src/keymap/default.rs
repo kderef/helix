@@ -238,6 +238,7 @@ pub fn default() -> HashMap<Mode, KeyTrie> {
                 "o" => agent_options,
                 "c" => agent_stop,
                 "n" => agent_new_session,
+                "t" => agent_threads,
             },
             "." => file_explorer_in_current_buffer_directory,
             "b" => buffer_picker,

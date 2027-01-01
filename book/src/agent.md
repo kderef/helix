@@ -24,7 +24,7 @@ Typing `@` completes the files and directories of the project, by any part of th
 
 The agent reads files from the disk, so save them first. There is a message if there are buffers with unsaved changes. Mentioned lines and mentioned files with unsaved changes are sent like they are in the buffer.
 
-Typing `/` at the start completes the commands of the agent, such as `/compact`, and the ones for its settings. `/clear` starts a new conversation.
+Typing `/` at the start completes the commands of the agent, such as `/compact`, and the ones for its settings. `/clear` starts a new conversation, and `/resume` opens an [earlier one](#threads).
 
 `Enter` accepts the completion at the top, or the one picked with `Tab`. If the command is already complete, it sends the message.
 
@@ -54,6 +54,16 @@ The conversation is a buffer that can't be edited. Movements, selections, search
 
 When the agent changes a file that is open, the buffer is reloaded, and `u` undoes the change. Buffers with unsaved changes stay as they are, and there is a message about it.
 
+### Threads
+
+`Space-i` `t` or `/resume` lists the earlier conversations, which are called threads. Type to search their titles, and press `Enter` to show a thread and continue it. What was written in the message stays.
+
+The agent stores the threads, so they are still there after Helix was closed. With Claude, this includes those from Claude Code in a terminal. The titles come from the agent too. What was said in a thread isn't searched.
+
+The threads of the current directory come first, and then those of all other projects. `%project` searches by project, such as `%project helix`. Opening a thread from another project changes the working directory to it, and only works if that workspace is [trusted](./workspace-trust.md).
+
+A thread keeps its own mode, and `options` from the configuration aren't applied to it. The statusline shows which mode that is.
+
 ### Keys
 
 | Key                | Description                                                         | Command             |
@@ -65,6 +75,7 @@ When the agent changes a file that is open, the buffer is reloaded, and `u` undo
 | `Space-i` `c`, `Ctrl-c` in the pane | Stop what the agent does                           | `agent_stop`        |
 | `Space-i` `n`      | Start a new conversation                                            | `agent_new_session` |
 | `Shift-Tab` in the message | Go to the next mode                                         |                     |
+| `Space-i` `t`      | Search earlier threads and continue one                             | `agent_threads`     |
 | `Ctrl-w` `i`       | Write a message, opening the pane if needed                         | `focus_agent`       |
 
 `:q`, `Ctrl-w` `q` and `Space-i` `i` hide the pane. `:q!` ends the agent and the conversation, as does quitting Helix.

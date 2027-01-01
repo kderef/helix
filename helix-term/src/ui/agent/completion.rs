@@ -17,7 +17,7 @@ use nucleo::{
     Matcher,
 };
 
-use super::{protocol::Command, Agent, CLEAR_COMMAND};
+use super::{protocol::Command, Agent, CLEAR_COMMAND, RESUME_COMMAND};
 use crate::{
     handlers::completion::{
         local_completion_transaction, CompletionItem, CompletionItems, CompletionResponse,
@@ -219,6 +219,11 @@ impl Agent {
             text: CLEAR_COMMAND.into(),
             kind: "command",
             documentation: Some("Start a new conversation".into()),
+        });
+        items.push(Item {
+            text: RESUME_COMMAND.into(),
+            kind: "command",
+            documentation: Some("Search earlier threads and continue one".into()),
         });
         for command in &session.commands {
             if !items.iter().any(|item| item.text == command.name) {
