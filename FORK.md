@@ -33,6 +33,11 @@
   - [x] Switch between agents (`space i s` or `/agent`), opencode was tried with a stand-in model
   - [x] Reopen the last agent and thread of each directory, or the agent's latest one there if none is recorded
   - [ ] Switch while an agent works, and say when it's done (idea)
+- [x] Resize and move panes
+  - [x] Resize splits and docked panes (`ctrl-w` and `<`, `>`, `+`, `-`, or `ctrl-w r` and then `hjkl`), `ctrl-w =` resets the sizes
+  - [x] Move docked panes to another side with `ctrl-w` and `H`, `J`, `K`, `L`
+  - [ ] Remember the layout after quitting (idea)
+  - [ ] File tree and agent above or below the splits (idea)
 
 ## Notes
 ### File tree pane
@@ -84,7 +89,12 @@ Limits: copies and moves are only recognized for lines yanked or deleted in the 
 - Not done: images, questions with a form (`elicitation`), MCP servers from Helix, paths with spaces in mentions.
 - Not tried: a real Claude account, Windows.
 
-Docks (`helix-view/src/tree.rs`): there can be one view per `DockKind`, the order of the enum is from the outermost to the innermost. For another pane, add a kind, its gutters in `pane_gutters`, and its size in `Editor::resize`. `Document::pane` has the kind and name, `is_pane()` is what buffer lists check.
+Docks (`helix-view/src/tree.rs`): there can be one view per `DockKind`, the order of the enum is from the outermost to the innermost. For another pane, add a kind, its gutters in `pane_gutters`, its side and size in `dock_layout` (`editor.rs`), and add it to the list in `Editor::resize`. `Document::pane` has the kind and name, `is_pane()` is what buffer lists check.
+
+Sizes (also `tree.rs`):
+- `Container::sizes` has the proportions of splits that were resized. It's empty until then, and that case still goes through upstream's code.
+- `Dock::layout` is what is used, `Dock::configured` what the configuration said last. `Editor::resize` passes the configuration in before each frame, and only the fields that changed since then replace what the user did. Closed docks are kept in `Tree::closed_docks`.
+- A view grows at the cost of its neighbors in the same container, then of containers further out, then of a dock next to it. A dock only takes room from the splits, never from another dock.
 
 ### Building
 - Set `HELIX_DISABLE_AUTO_GRAMMAR_BUILD=1` when running several cargo builds at once. Otherwise they fetch the same grammar repositories and can fail.

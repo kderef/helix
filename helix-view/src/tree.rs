@@ -18,6 +18,8 @@ pub struct Tree {
 
     /// From the outermost to the innermost.
     docks: Vec<Dock>,
+    /// Docks that aren't shown, to open them again where they were and with the size they had.
+    closed_docks: Vec<Dock>,
     /// The split that had focus before a dock.
     previous_split: Option<ViewId>,
 }
@@ -38,6 +40,9 @@ const MIN_SPLITS_WIDTH: u16 = 20;
 /// One line and the statusline.
 const MIN_DOCK_HEIGHT: u16 = 2;
 const MIN_SPLITS_HEIGHT: u16 = 4;
+/// How small a split can be made.
+const MIN_SPLIT_WIDTH: u16 = 10;
+const MIN_SPLIT_HEIGHT: u16 = 3;
 
 /// A view beside the splits that isn't part of their layout. It's its own parent, and it isn't
 /// visited by [`Tree::traverse`].
@@ -45,11 +50,45 @@ const MIN_SPLITS_HEIGHT: u16 = 4;
 struct Dock {
     kind: DockKind,
     view: ViewId,
+    layout: DockLayout,
+    /// What `layout` was before the user moved or resized the dock.
+    configured: DockLayout,
+}
+
+/// Where a dock is and how big it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DockLayout {
     /// The side of the splits that the dock is on.
-    side: Direction,
-    /// The height if it's above or below the splits, otherwise the width with the border towards
-    /// the splits.
-    size: u16,
+    pub side: Direction,
+    /// The width with the border towards the splits. Only used on the left and right.
+    pub width: u16,
+    /// Only used above and below the splits, and for the prompt of the agent.
+    pub height: u16,
+}
+
+impl DockLayout {
+    fn size(&self) -> u16 {
+        match self.side.axis() {
+            Layout::Vertical => self.width,
+            Layout::Horizontal => self.height,
+        }
+    }
+}
+
+impl Dock {
+    /// Takes over what changed in the configuration. Anything else stays as the user made it.
+    fn configure(&mut self, new: DockLayout) {
+        let old = std::mem::replace(&mut self.configured, new);
+        if old.side != new.side {
+            self.layout.side = new.side;
+        }
+        if old.width != new.width {
+            self.layout.width = new.width;
+        }
+        if old.height != new.height {
+            self.layout.height = new.height;
+        }
+    }
 }
 
 /// Divides the dock of the agent into the output and the prompt below it. The output gets the whole
@@ -130,6 +169,14 @@ pub enum Direction {
 }
 
 impl Direction {
+    /// The layout that puts views beside each other in this direction.
+    fn axis(self) -> Layout {
+        match self {
+            Self::Left | Self::Right => Layout::Vertical,
+            Self::Up | Self::Down => Layout::Horizontal,
+        }
+    }
+
     fn opposite(self) -> Self {
         match self {
             Self::Up => Self::Down,
@@ -144,6 +191,8 @@ impl Direction {
 pub struct Container {
     layout: Layout,
     children: Vec<ViewId>,
+    /// The sizes of the children relative to each other. Empty if all have the same size.
+    sizes: Vec<u16>,
     area: Rect,
 }
 
@@ -152,9 +201,90 @@ impl Container {
         Self {
             layout,
             children: Vec::new(),
+            sizes: Vec::new(),
             area: Rect::default(),
         }
     }
+
+    /// Adds `new` after `child`. If the children were resized, they share the room of `child`.
+    fn insert_after(&mut self, child: ViewId, new: ViewId) {
+        let pos = self.children.iter().position(|&id| id == child).unwrap();
+        self.children.insert(pos + 1, new);
+        if let Some(size) = self.sizes.get_mut(pos) {
+            let half = (*size / 2).max(1);
+            *size = (*size - *size / 2).max(1);
+            self.sizes.insert(pos + 1, half);
+        }
+    }
+
+    fn remove(&mut self, pos: usize) {
+        self.children.remove(pos);
+        if !self.sizes.is_empty() {
+            self.sizes.remove(pos);
+        }
+    }
+}
+
+/// The room between `len` children of a container.
+fn total_gap(layout: Layout, len: usize) -> u16 {
+    match layout {
+        Layout::Vertical => len.saturating_sub(1) as u16,
+        Layout::Horizontal => 0,
+    }
+}
+
+/// Divides `total` in proportion to `sizes`, without going below `mins`. Returns `None` if there
+/// isn't enough room for that.
+fn distribute(total: u16, sizes: &[u16], mins: &[u16]) -> Option<Vec<u16>> {
+    let sum = |sizes: &[u16]| sizes.iter().map(|&size| u64::from(size)).sum::<u64>();
+    let all = sum(sizes);
+    if all == 0 || sum(mins) > u64::from(total) {
+        return None;
+    }
+    let (mut before, mut end) = (0, 0);
+    let mut result: Vec<u16> = sizes
+        .iter()
+        .map(|&size| {
+            before += u64::from(size);
+            let start = std::mem::replace(&mut end, u64::from(total) * before / all);
+            (end - start) as u16
+        })
+        .collect();
+    for index in 0..result.len() {
+        while result[index] < mins[index] {
+            let spare = |other: usize| result[other].saturating_sub(mins[other]);
+            let largest = (0..result.len()).max_by_key(|&other| spare(other))?;
+            let taken = spare(largest).min(mins[index] - result[index]);
+            result[largest] -= taken;
+            result[index] += taken;
+        }
+    }
+    Some(result)
+}
+
+/// Grows or shrinks one of `sizes` by up to `amount`. The room comes from the ones after it, or if
+/// that isn't enough, from the ones before it. Returns whether anything changed.
+fn shift_sizes(sizes: &mut [u16], mins: &[u16], index: usize, amount: i32) -> bool {
+    let mut left = u16::try_from(amount.unsigned_abs()).unwrap_or(u16::MAX);
+    if amount < 0 {
+        let neighbor = if index + 1 < sizes.len() {
+            index + 1
+        } else {
+            index - 1
+        };
+        let given = left.min(sizes[index].saturating_sub(mins[index]));
+        sizes[index] -= given;
+        sizes[neighbor] += given;
+        return given > 0;
+    }
+    let before = sizes[index];
+    for other in (index + 1..sizes.len()).chain((0..index).rev()) {
+        let taken = left.min(sizes[other].saturating_sub(mins[other]));
+        sizes[other] -= taken;
+        sizes[index] += taken;
+        left -= taken;
+    }
+    sizes[index] != before
 }
 
 impl Default for Container {
@@ -181,22 +311,32 @@ impl Tree {
             nodes,
             stack: Vec::new(),
             docks: Vec::new(),
+            closed_docks: Vec::new(),
             previous_split: None,
         }
     }
 
-    /// Adds a view beside the splits. It doesn't get focus. There can be one of each kind.
-    pub fn dock(&mut self, kind: DockKind, view: View, side: Direction, size: u16) -> ViewId {
+    /// Adds a view beside the splits. It doesn't get focus. There can be one of each kind. If there
+    /// was one before that the user moved or resized, this takes its place.
+    pub fn dock(&mut self, kind: DockKind, view: View, layout: DockLayout) -> ViewId {
         debug_assert!(self.docked(kind).is_none());
         let node = self.nodes.insert(Node::view(view));
         self.nodes[node].parent = node;
         self.get_mut(node).id = node;
         let index = self.docks.partition_point(|dock| dock.kind < kind);
-        let dock = Dock {
-            kind,
-            view: node,
-            side,
-            size,
+        let closed = self.closed_docks.iter().position(|dock| dock.kind == kind);
+        let dock = match closed.map(|index| self.closed_docks.swap_remove(index)) {
+            Some(mut dock) => {
+                dock.view = node;
+                dock.configure(layout);
+                dock
+            }
+            None => Dock {
+                kind,
+                view: node,
+                layout,
+                configured: layout,
+            },
         };
         self.docks.insert(index, dock);
         self.recalculate();
@@ -236,16 +376,247 @@ impl Tree {
         docks.filter(|dock| dock.kind != DockKind::AgentPrompt)
     }
 
-    pub fn set_dock_layout(&mut self, kind: DockKind, side: Direction, size: u16) -> bool {
+    /// Sets the layout from the configuration. This only changes what is different from the last
+    /// time, so that it doesn't undo what the user did. Returns whether anything changed.
+    pub fn set_dock_layout(&mut self, kind: DockKind, layout: DockLayout) -> bool {
         match self.docks.iter_mut().find(|dock| dock.kind == kind) {
-            Some(dock) if (dock.side, dock.size) != (side, size) => {
-                dock.side = side;
-                dock.size = size;
+            Some(dock) if dock.configured != layout => {
+                dock.configure(layout);
                 self.recalculate();
                 true
             }
             _ => false,
         }
+    }
+
+    /// Moves a dock to another side of the splits.
+    pub fn move_dock(&mut self, kind: DockKind, side: Direction) -> Result<(), &'static str> {
+        if kind != DockKind::Terminal && side.axis() == Layout::Horizontal {
+            return Err("This pane can only be on the left or right");
+        }
+        let is_moved = |dock: &Dock| match kind {
+            DockKind::Agent | DockKind::AgentPrompt => {
+                matches!(dock.kind, DockKind::Agent | DockKind::AgentPrompt)
+            }
+            _ => dock.kind == kind,
+        };
+        let visible = self.visible_docks().count();
+        let old: Vec<_> = self.docks.iter().map(|dock| dock.layout).collect();
+        for dock in self.docks.iter_mut().filter(|dock| is_moved(dock)) {
+            dock.layout.side = side;
+        }
+        self.recalculate();
+        if self.visible_docks().count() < visible {
+            for (dock, layout) in self.docks.iter_mut().zip(old) {
+                dock.layout = layout;
+            }
+            self.recalculate();
+            return Err("There is no room for the pane on that side");
+        }
+        Ok(())
+    }
+
+    /// Makes the focused view wider (`Layout::Vertical`) or taller (`Layout::Horizontal`), or the
+    /// opposite if `amount` is negative. Returns whether there was room for any of it.
+    pub fn resize_focused(&mut self, axis: Layout, amount: i32) -> bool {
+        let is_changed = match self.dock_kind(self.focus) {
+            Some(kind) => self.resize_dock_beside(Some(kind), axis, amount),
+            None => match self.resize_split(self.focus, axis, amount) {
+                Some(true) => true,
+                // it's as small as it can be
+                Some(false) if amount < 0 => false,
+                _ => self.resize_dock_beside(None, axis, amount),
+            },
+        };
+        if is_changed {
+            self.recalculate();
+        }
+        is_changed
+    }
+
+    /// Gives all splits the same size again, and the docks the configured one.
+    pub fn reset_sizes(&mut self) {
+        for node in self.nodes.values_mut() {
+            if let Content::Container(container) = &mut node.content {
+                container.sizes.clear();
+            }
+        }
+        for dock in self.docks.iter_mut().chain(&mut self.closed_docks) {
+            dock.layout.width = dock.configured.width;
+            dock.layout.height = dock.configured.height;
+        }
+        self.recalculate();
+    }
+
+    /// Returns `None` if there are no splits beside `view` on this axis.
+    fn resize_split(&mut self, view: ViewId, axis: Layout, amount: i32) -> Option<bool> {
+        let mut result = None;
+        let mut child = view;
+        loop {
+            let parent = self.nodes[child].parent;
+            if parent == child {
+                return result;
+            }
+            let Content::Container(container) = &self.nodes[parent].content else {
+                unreachable!()
+            };
+            if container.layout == axis && container.children.len() > 1 {
+                let children = &container.children;
+                let index = children.iter().position(|&id| id == child).unwrap();
+                let mut sizes: Vec<_> = children.iter().map(|&id| self.size(id, axis)).collect();
+                let mins = self.min_sizes(children, axis);
+                if shift_sizes(&mut sizes, &mins, index, amount) {
+                    self.container_mut(parent).sizes = sizes;
+                    return Some(true);
+                }
+                result = Some(false);
+                if amount < 0 {
+                    return result;
+                }
+            }
+            child = parent;
+        }
+    }
+
+    /// Resizes the view of this kind, or the splits if it's `None`, by changing the size of a dock:
+    /// its own, or the one next to it.
+    fn resize_dock_beside(&mut self, kind: Option<DockKind>, axis: Layout, amount: i32) -> bool {
+        let is_agent = matches!(kind, Some(DockKind::Agent | DockKind::AgentPrompt));
+        if is_agent && axis == Layout::Horizontal {
+            let prompt = self.docked(DockKind::AgentPrompt);
+            if prompt.is_some_and(|prompt| self.is_visible(prompt)) {
+                let is_prompt = kind == Some(DockKind::AgentPrompt);
+                let amount = if is_prompt { amount } else { -amount };
+                return self.resize_dock(DockKind::AgentPrompt, amount);
+            }
+        }
+        let kind = if is_agent {
+            Some(DockKind::Agent)
+        } else {
+            kind
+        };
+        // the ones further inside don't limit it
+        let mut docks = self.outer_docks().rev();
+        let dock = docks.find(|dock| {
+            dock.layout.side.axis() == axis && kind.is_none_or(|kind| dock.kind <= kind)
+        });
+        let found = dock.map(|dock| dock.kind);
+        drop(docks);
+        match found {
+            Some(other) if Some(other) == kind => self.resize_dock(other, amount),
+            Some(other) => self.resize_dock(other, -amount),
+            None => false,
+        }
+    }
+
+    fn resize_dock(&mut self, kind: DockKind, amount: i32) -> bool {
+        let index = self.docks.iter().position(|dock| dock.kind == kind);
+        let Some(index) = index else {
+            return false;
+        };
+        let Dock { view, layout, .. } = self.docks[index];
+        let axis = match kind {
+            DockKind::AgentPrompt => Layout::Horizontal,
+            _ => layout.side.axis(),
+        };
+        // not what is in the layout, as there can be less room than that
+        let (size, min) = match axis {
+            Layout::Vertical => (self.size(view, axis) + 1, MIN_DOCK_WIDTH),
+            Layout::Horizontal => (self.size(view, axis), MIN_DOCK_HEIGHT),
+        };
+        let room = match (kind, self.docked(DockKind::Agent)) {
+            (DockKind::AgentPrompt, Some(agent)) => {
+                self.size(agent, axis).saturating_sub(MIN_DOCK_HEIGHT)
+            }
+            _ => {
+                let min_splits = match axis {
+                    Layout::Vertical => MIN_SPLITS_WIDTH,
+                    Layout::Horizontal => MIN_SPLITS_HEIGHT,
+                };
+                let min_splits = min_splits.max(self.min_size(self.root, axis));
+                self.size(self.root, axis).saturating_sub(min_splits)
+            }
+        };
+        let change = u16::try_from(amount.unsigned_abs()).unwrap_or(u16::MAX);
+        let new_size = if amount < 0 {
+            size - change.min(size.saturating_sub(min))
+        } else {
+            size + change.min(room)
+        };
+        let layout = &mut self.docks[index].layout;
+        match axis {
+            Layout::Vertical => layout.width = new_size,
+            Layout::Horizontal => layout.height = new_size,
+        }
+        new_size != size
+    }
+
+    /// The width (`Layout::Vertical`) or height (`Layout::Horizontal`) of a view or container.
+    fn size(&self, id: ViewId, axis: Layout) -> u16 {
+        let area = match &self.nodes[id].content {
+            Content::View(view) => view.area,
+            Content::Container(container) => container.area,
+        };
+        match axis {
+            Layout::Vertical => area.width,
+            Layout::Horizontal => area.height,
+        }
+    }
+
+    /// How small a split or container can be made.
+    fn min_size(&self, id: ViewId, axis: Layout) -> u16 {
+        match &self.nodes[id].content {
+            Content::View(_) => match axis {
+                Layout::Vertical => MIN_SPLIT_WIDTH,
+                Layout::Horizontal => MIN_SPLIT_HEIGHT,
+            },
+            Content::Container(container) => {
+                let mins = self.min_sizes(&container.children, axis);
+                if container.layout != axis {
+                    return mins.into_iter().max().unwrap_or(0);
+                }
+                let gaps = total_gap(axis, mins.len());
+                mins.into_iter().fold(gaps, u16::saturating_add)
+            }
+        }
+    }
+
+    fn min_sizes(&self, ids: &[ViewId], axis: Layout) -> Vec<u16> {
+        ids.iter().map(|&id| self.min_size(id, axis)).collect()
+    }
+
+    /// The areas of the children of a container that were resized. Returns `None` if they weren't,
+    /// or if there isn't enough room for that.
+    fn resized_areas(&self, id: ViewId, area: Rect) -> Option<Vec<(ViewId, Rect)>> {
+        let Content::Container(container) = &self.nodes[id].content else {
+            return None;
+        };
+        if container.sizes.is_empty() {
+            return None;
+        }
+        let axis = container.layout;
+        let total = match axis {
+            Layout::Vertical => area.width,
+            Layout::Horizontal => area.height,
+        };
+        let total = total.saturating_sub(total_gap(axis, container.children.len()));
+        let mins = self.min_sizes(&container.children, axis);
+        let sizes = distribute(total, &container.sizes, &mins)?;
+        let (mut x, mut y) = (area.x, area.y);
+        let children = container.children.iter().zip(sizes);
+        let areas = children.map(|(&child, size)| match axis {
+            Layout::Vertical => {
+                let area = Rect::new(x, y, size, area.height);
+                x += size + 1;
+                (child, area)
+            }
+            Layout::Horizontal => {
+                let area = Rect::new(x, y, area.width, size);
+                y += size;
+                (child, area)
+            }
+        });
+        Some(areas.collect())
     }
 
     /// The split or dock to go to from `view`.
@@ -260,18 +631,18 @@ impl Tree {
         }
         // from here on the prompt is a part of the agent's dock
         let view = agent.filter(|_| Some(view) == prompt).unwrap_or(view);
-        let on_this_side = |dock: &&Dock| dock.side == direction;
+        let on_this_side = |dock: &&Dock| dock.layout.side == direction;
         let Some(dock) = self.docks.iter().find(|dock| dock.view == view) else {
             return self.find_split_in_direction(view, direction).or_else(|| {
                 let mut docks = self.outer_docks().rev();
                 docks.find(on_this_side).map(|dock| dock.view)
             });
         };
-        if direction == dock.side.opposite() {
+        if direction == dock.layout.side.opposite() {
             // another dock can be between this one and the splits
             return self
                 .outer_docks()
-                .find(|other| other.kind > dock.kind && other.side == dock.side)
+                .find(|other| other.kind > dock.kind && other.layout.side == dock.layout.side)
                 .map(|dock| dock.view)
                 .or_else(|| self.focused_split());
         }
@@ -320,19 +691,11 @@ impl Tree {
             _ => unreachable!(),
         };
 
-        // insert node after the current item if there is children already
-        let pos = if container.children.is_empty() {
-            0
+        if container.children.is_empty() {
+            container.children.push(node);
         } else {
-            let pos = container
-                .children
-                .iter()
-                .position(|&child| child == focus)
-                .unwrap();
-            pos + 1
-        };
-
-        container.children.insert(pos, node);
+            container.insert_after(focus, node);
+        }
         // focus the new node
         self.focus = node;
 
@@ -359,18 +722,11 @@ impl Tree {
             _ => unreachable!(),
         };
         if container.layout == layout {
-            // insert node after the current item if there is children already
-            let pos = if container.children.is_empty() {
-                0
+            if container.children.is_empty() {
+                container.children.push(node);
             } else {
-                let pos = container
-                    .children
-                    .iter()
-                    .position(|&child| child == focus)
-                    .unwrap();
-                pos + 1
-            };
-            container.children.insert(pos, node);
+                container.insert_after(focus, node);
+            }
             self.nodes[node].parent = parent;
         } else {
             let mut split = Node::container(layout);
@@ -445,7 +801,7 @@ impl Tree {
             container.children[pos] = new;
             self.nodes[new].parent = parent;
         } else {
-            container.children.remove(pos);
+            container.remove(pos);
         }
     }
 
@@ -454,7 +810,9 @@ impl Tree {
             if self.focus == index {
                 self.leave_dock();
             }
-            self.docks.retain(|dock| dock.view != index);
+            let position = self.docks.iter().position(|dock| dock.view == index);
+            let dock = position.map(|position| self.docks.remove(position));
+            self.closed_docks.extend(dock);
             self.nodes.remove(index);
             self.recalculate();
             return;
@@ -568,22 +926,19 @@ impl Tree {
         let mut splits_area = self.area;
         for index in 0..self.docks.len() {
             let Dock {
-                kind,
-                view,
-                side,
-                size,
+                kind, view, layout, ..
             } = self.docks[index];
             if kind == DockKind::AgentPrompt {
                 let Some(agent) = self.docked(DockKind::Agent) else {
                     self.get_mut(view).area = Rect::default();
                     continue;
                 };
-                let (output, prompt) = prompt_areas(self.get(agent).area, size);
+                let (output, prompt) = prompt_areas(self.get(agent).area, layout.height);
                 self.get_mut(agent).area = output;
                 self.get_mut(view).area = prompt;
                 continue;
             }
-            let areas = dock_areas(splits_area, side, size);
+            let areas = dock_areas(splits_area, layout.side, layout.size());
             // a view without an area isn't drawn
             let (dock_area, rest) = areas.unwrap_or((Rect::default(), splits_area));
             self.get_mut(view).area = dock_area;
@@ -605,6 +960,12 @@ impl Tree {
         // b) node is container, calculate areas for each child and push them on the stack
 
         while let Some((key, area)) = self.stack.pop() {
+            if let Some(areas) = self.resized_areas(key, area) {
+                self.container_mut(key).area = area;
+                self.stack.extend(areas);
+                continue;
+            }
+
             let node = &mut self.nodes[key];
 
             match &mut node.content {
@@ -969,6 +1330,216 @@ mod test {
     use crate::editor::GutterConfig;
     use crate::DocumentId;
 
+    fn layout(side: Direction, size: u16) -> DockLayout {
+        DockLayout {
+            side,
+            width: size,
+            height: size,
+        }
+    }
+
+    fn view() -> View {
+        View::new(DocumentId::default(), GutterConfig::default())
+    }
+
+    fn widths(tree: &Tree) -> Vec<u16> {
+        tree.traverse().map(|(_, view)| view.area.width).collect()
+    }
+
+    #[test]
+    fn resize_splits() {
+        use Layout::*;
+        let mut tree = Tree::new(Rect::new(0, 0, 102, 30));
+        let first = tree.insert(view());
+        // there is nothing beside it
+        assert!(!tree.resize_focused(Vertical, 5));
+        let second = tree.split(view(), Vertical);
+        let third = tree.split(view(), Vertical);
+        tree.reset_sizes();
+        assert_eq!(widths(&tree), [33, 33, 34]);
+
+        tree.focus = first;
+        assert!(tree.resize_focused(Vertical, 7));
+        assert_eq!(widths(&tree), [40, 26, 34]);
+        assert_eq!(tree.get(second).area.x, 41);
+        assert_eq!(tree.get(third).area, Rect::new(68, 0, 34, 30));
+        assert!(tree.resize_focused(Vertical, -7));
+        assert_eq!(widths(&tree), [33, 33, 34]);
+        // the last one has only the one before it
+        tree.focus = third;
+        assert!(tree.resize_focused(Vertical, -4));
+        assert_eq!(widths(&tree), [33, 37, 30]);
+        assert!(!tree.resize_focused(Horizontal, 1));
+
+        // as far as it goes
+        assert!(tree.resize_focused(Vertical, i32::MAX));
+        assert_eq!(widths(&tree), [10, 10, 80]);
+        assert!(!tree.resize_focused(Vertical, 1));
+        tree.focus = first;
+        assert!(!tree.resize_focused(Vertical, -1));
+
+        // the proportions stay when the screen changes, also after it got too small for them
+        tree.resize(Rect::new(0, 0, 52, 30));
+        assert_eq!(widths(&tree), [10, 10, 30]);
+        tree.resize(Rect::new(0, 0, 20, 30));
+        assert_eq!(widths(&tree).iter().sum::<u16>(), 18);
+        tree.resize(Rect::new(0, 0, 202, 30));
+        assert_eq!(widths(&tree), [20, 20, 160]);
+
+        // a new one shares the room of the focused one, and gives it to all when it's closed
+        tree.focus = third;
+        let fourth = tree.split(view(), Vertical);
+        assert_eq!(widths(&tree).len(), 4);
+        assert_eq!(widths(&tree)[0], 19);
+        assert!(widths(&tree)[2].abs_diff(widths(&tree)[3]) <= 1);
+        tree.remove(fourth);
+        assert_eq!(widths(&tree).iter().sum::<u16>(), 200);
+
+        tree.reset_sizes();
+        assert_eq!(widths(&tree), [67, 67, 66]);
+    }
+
+    #[test]
+    fn resize_nested_splits() {
+        use Layout::*;
+        let mut tree = Tree::new(Rect::new(0, 0, 101, 30));
+        let left = tree.insert(view());
+        let top = tree.split(view(), Vertical);
+        let bottom = tree.split(view(), Horizontal);
+        assert!(tree.resize_focused(Horizontal, 5));
+        assert_eq!(tree.get(top).area, Rect::new(51, 0, 50, 10));
+        assert_eq!(tree.get(bottom).area, Rect::new(51, 10, 50, 20));
+        // the width is the one of both
+        assert!(tree.resize_focused(Vertical, 10));
+        assert_eq!(tree.get(left).area.width, 40);
+        assert_eq!(tree.get(top).area, Rect::new(41, 0, 60, 10));
+        assert_eq!(tree.get(bottom).area, Rect::new(41, 10, 60, 20));
+        // all of the splits within one need room
+        let _ = tree.split(view(), Vertical);
+        tree.focus = left;
+        assert!(tree.resize_focused(Vertical, 100));
+        assert_eq!(tree.get(top).area.width, 21);
+        // closing one of two leaves the size of the others alone
+        tree.remove(top);
+        assert_eq!(tree.get(left).area.width, 79);
+    }
+
+    #[test]
+    fn distribute_sizes() {
+        assert_eq!(distribute(10, &[3, 7], &[1, 1]), Some(vec![3, 7]));
+        assert_eq!(distribute(10, &[1, 99], &[3, 3]), Some(vec![3, 7]));
+        assert_eq!(distribute(9, &[1, 1, 50], &[3, 3, 3]), Some(vec![3, 3, 3]));
+        assert_eq!(distribute(8, &[1, 1, 50], &[3, 3, 3]), None);
+        let max = u16::MAX;
+        let sizes = distribute(max, &[max; 3], &[0; 3]).unwrap();
+        assert_eq!(sizes, [max / 3; 3]);
+    }
+
+    #[test]
+    fn resize_docks() {
+        use Direction::*;
+        use Layout::*;
+        let mut tree = Tree::new(Rect::new(0, 0, 150, 30));
+        let split = tree.insert(view());
+        let files = tree.dock(DockKind::FileTree, view(), layout(Left, 30));
+        let terminal = tree.dock(DockKind::Terminal, view(), layout(Down, 10));
+        let agent = tree.dock(DockKind::Agent, view(), layout(Right, 40));
+        let prompt = tree.dock(DockKind::AgentPrompt, view(), layout(Right, 5));
+        let sizes = |tree: &Tree| {
+            (
+                tree.get(files).area.width,
+                tree.get(terminal).area.height,
+                tree.get(agent).area.width,
+                tree.get(prompt).area.height,
+            )
+        };
+        assert_eq!(sizes(&tree), (29, 10, 39, 5));
+        for (focus, axis, amount, expected) in [
+            (files, Vertical, 5, (34, 10, 39, 5)),
+            (terminal, Horizontal, -2, (34, 8, 39, 5)),
+            (agent, Vertical, 5, (34, 8, 44, 5)),
+            (prompt, Vertical, -5, (34, 8, 39, 5)),
+            (prompt, Horizontal, 3, (34, 8, 39, 8)),
+            (agent, Horizontal, 1, (34, 8, 39, 7)),
+            // the views beside a dock
+            (terminal, Vertical, 5, (29, 8, 39, 7)),
+            (split, Vertical, 5, (29, 8, 34, 7)),
+            (split, Horizontal, -2, (29, 10, 34, 7)),
+        ] {
+            tree.focus = focus;
+            assert!(tree.resize_focused(axis, amount));
+            assert_eq!(sizes(&tree), expected);
+        }
+        tree.focus = files;
+        assert!(!tree.resize_focused(Horizontal, 1));
+
+        // it doesn't push out the others
+        assert!(tree.resize_focused(Vertical, 1000));
+        assert!(!tree.resize_focused(Vertical, 1));
+        assert_eq!(tree.get(split).area.width, MIN_SPLITS_WIDTH);
+        assert_eq!(tree.get(agent).area.width, 34);
+        assert!(tree.resize_focused(Vertical, -1000));
+        assert!(!tree.resize_focused(Vertical, -1));
+        assert_eq!(tree.get(files).area.width, MIN_DOCK_WIDTH - 1);
+
+        // it has the same size when it's opened again, unless the configuration changed
+        tree.remove(files);
+        let files = tree.dock(DockKind::FileTree, view(), layout(Left, 30));
+        assert_eq!(tree.get(files).area.width, MIN_DOCK_WIDTH - 1);
+        assert!(!tree.set_dock_layout(DockKind::FileTree, layout(Left, 30)));
+        tree.remove(files);
+        let files = tree.dock(DockKind::FileTree, view(), layout(Left, 25));
+        assert_eq!(tree.get(files).area.width, 24);
+
+        tree.reset_sizes();
+        assert_eq!(tree.get(agent).area.width, 39);
+        assert_eq!(tree.get(prompt).area.height, 5);
+    }
+
+    #[test]
+    fn move_docks() {
+        use Direction::*;
+        let mut tree = Tree::new(Rect::new(0, 0, 100, 30));
+        let split = tree.insert(view());
+        let config = DockLayout {
+            side: Down,
+            width: 40,
+            height: 10,
+        };
+        let terminal = tree.dock(DockKind::Terminal, view(), config);
+        let agent = tree.dock(DockKind::Agent, view(), layout(Right, 30));
+        let prompt = tree.dock(DockKind::AgentPrompt, view(), layout(Right, 5));
+        for (side, area) in [
+            (Left, Rect::new(0, 0, 39, 30)),
+            (Up, Rect::new(0, 0, 100, 10)),
+            (Right, Rect::new(61, 0, 39, 30)),
+        ] {
+            assert_eq!(tree.move_dock(DockKind::Terminal, side), Ok(()));
+            assert_eq!(tree.get(terminal).area, area);
+        }
+        assert_eq!(tree.move_dock(DockKind::AgentPrompt, Left), Ok(()));
+        assert_eq!(tree.get(agent).area, Rect::new(0, 0, 29, 25));
+        assert_eq!(tree.get(prompt).area, Rect::new(0, 25, 29, 5));
+        assert_eq!(tree.get(split).area, Rect::new(30, 0, 30, 30));
+        assert!(tree.move_dock(DockKind::Agent, Down).is_err());
+
+        // a change of the configuration only changes what is different
+        let config = DockLayout {
+            width: 20,
+            ..config
+        };
+        assert!(tree.set_dock_layout(DockKind::Terminal, config));
+        assert_eq!(tree.get(terminal).area, Rect::new(81, 0, 19, 30));
+        let config = DockLayout { side: Up, ..config };
+        assert!(tree.set_dock_layout(DockKind::Terminal, config));
+        assert_eq!(tree.get(terminal).area, Rect::new(0, 0, 100, 10));
+
+        // no room
+        tree.resize(Rect::new(0, 0, 35, 30));
+        assert!(tree.move_dock(DockKind::Terminal, Left).is_err());
+        assert_eq!(tree.get(terminal).area, Rect::new(0, 0, 35, 10));
+    }
+
     #[test]
     fn dock_leaves_room_for_the_splits() {
         use Direction::*;
@@ -1009,7 +1580,7 @@ mod test {
         let view = || View::new(DocumentId::default(), GutterConfig::default());
         let mut tree = Tree::new(Rect::new(0, 0, 100, 10));
         let first = tree.insert(view());
-        let dock = tree.dock(DockKind::FileTree, view(), Direction::Left, 30);
+        let dock = tree.dock(DockKind::FileTree, view(), layout(Direction::Left, 30));
         assert_eq!(tree.focus, first);
         assert_eq!(tree.get(first).area, Rect::new(30, 0, 70, 10));
         assert_eq!(tree.traverse().count(), 1);
@@ -1053,8 +1624,8 @@ mod test {
         let mut tree = Tree::new(Rect::new(0, 0, 100, 20));
         let split = tree.insert(view());
         // the order doesn't matter
-        let terminal = tree.dock(DockKind::Terminal, view(), Down, 5);
-        let files = tree.dock(DockKind::FileTree, view(), Left, 30);
+        let terminal = tree.dock(DockKind::Terminal, view(), layout(Down, 5));
+        let files = tree.dock(DockKind::FileTree, view(), layout(Left, 30));
         assert_eq!(tree.get(files).area, Rect::new(0, 0, 29, 20));
         assert_eq!(tree.get(terminal).area, Rect::new(30, 15, 70, 5));
         assert_eq!(tree.get(split).area, Rect::new(30, 0, 70, 15));
@@ -1074,7 +1645,7 @@ mod test {
         check(&mut tree, expected);
 
         // both on the same side
-        assert!(tree.set_dock_layout(DockKind::Terminal, Left, 40));
+        assert!(tree.set_dock_layout(DockKind::Terminal, layout(Left, 40)));
         assert_eq!(tree.get(terminal).area, Rect::new(30, 0, 39, 20));
         assert_eq!(tree.get(split).area, Rect::new(70, 0, 30, 20));
         let expected = [

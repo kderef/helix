@@ -100,7 +100,8 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
         viewport.x,
         viewport.y,
         &context.parts.left,
-        context.parts.left.width() as u16,
+        // don't draw over the next view
+        viewport.width.min(context.parts.left.width() as u16),
     );
 
     // Right side of the status line.
@@ -119,7 +120,8 @@ pub fn render(context: &mut RenderContext, viewport: Rect, surface: &mut Surface
                 .saturating_sub(context.parts.right.width() as u16),
         viewport.y,
         &context.parts.right,
-        context.parts.right.width() as u16,
+        // don't draw over the next view
+        viewport.width.min(context.parts.right.width() as u16),
     );
 
     // Center of the status line.

@@ -384,6 +384,41 @@ async fn position() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn move_and_resize() -> anyhow::Result<()> {
+    let mut config = config();
+    config.editor.terminal_pane.height = 20;
+    config.editor.terminal_pane.width = 40;
+    let mut test = Test::open(config).await?;
+    let area = |test: &Test| {
+        let tree = &test.app.editor.tree;
+        tree.get(tree.docked(DockKind::Terminal).unwrap()).area
+    };
+    // the screen has 120 columns and 150 lines, one of them for messages
+    test.keys("<C-w>+10<C-w>+").await;
+    assert_eq!(area(&test), Rect::new(0, 117, 120, 32));
+    test.keys("<C-w>H").await;
+    assert_eq!(area(&test), Rect::new(0, 0, 39, 149));
+    test.keys("<C-w>rll3h<esc>").await;
+    assert_eq!(area(&test), Rect::new(0, 0, 46, 149));
+    // the program is told about it
+    test.keys("i<C-u>stty size<ret><esc>").await;
+    test.wait_for_text("\n148 46\n$ \n").await;
+
+    // it stays like that when it's hidden, and when something else is configured
+    test.keys("<space>t").await;
+    assert!(!test.is_focused());
+    test.keys("<space>t<esc>").await;
+    assert_eq!(area(&test), Rect::new(0, 0, 46, 149));
+    test.keys(":set terminal-pane.height 30<ret>").await;
+    assert_eq!(area(&test), Rect::new(0, 0, 46, 149));
+    test.keys("<C-w>J").await;
+    assert_eq!(area(&test), Rect::new(0, 119, 120, 30));
+    test.keys("<C-w>-<C-w>L<C-w>=").await;
+    assert_eq!(area(&test), Rect::new(81, 0, 39, 149));
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn escape() -> anyhow::Result<()> {
     // full screen programs get it
     let mut test = Test::open(config()).await?;

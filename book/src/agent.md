@@ -16,7 +16,7 @@ The agent can run what a project sets up for it, like hooks in `.claude/settings
 
 ### Writing messages
 
-`Space-i` `i` opens the pane, and hides it again. The agent goes on while it's hidden. `Ctrl-w` `i` goes to the message from anywhere. The conversation is at the top, and the message below it.
+`Space-i` `i` opens the pane, and hides it again. The agent goes on while it's hidden. `Ctrl-w` `i` goes to the message from anywhere. The conversation is at the top, and the message below it. To resize or move the pane, see [Resizing and moving windows](./keymap.md#resizing-and-moving-windows).
 
 The message is a normal buffer with all modes. `Enter` sends it in insert mode, and `Ctrl-j` starts a new line. Set `enter-sends = false` if `Enter` should start a new line instead. `Enter` in normal mode and `:w` always send it. `u` gets a message back that was sent.
 

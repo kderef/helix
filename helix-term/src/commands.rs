@@ -553,11 +553,16 @@ impl MappableCommand {
         jump_view_left, "Jump to left split",
         jump_view_up, "Jump to split above",
         jump_view_down, "Jump to split below",
-        swap_view_right, "Swap with right split",
-        swap_view_left, "Swap with left split",
-        swap_view_up, "Swap with split above",
-        swap_view_down, "Swap with split below",
+        swap_view_right, "Swap with right split or move pane right",
+        swap_view_left, "Swap with left split or move pane left",
+        swap_view_up, "Swap with split above or move pane up",
+        swap_view_down, "Swap with split below or move pane down",
         transpose_view, "Transpose splits",
+        widen_view, "Make window wider",
+        narrow_view, "Make window narrower",
+        heighten_view, "Make window taller",
+        shorten_view, "Make window shorter",
+        reset_view_sizes, "Reset window sizes",
         rotate_view, "Goto next window",
         rotate_view_reverse, "Goto previous window",
         hsplit, "Horizontal bottom split",
@@ -6098,6 +6103,41 @@ fn swap_view_down(cx: &mut Context) {
 
 fn transpose_view(cx: &mut Context) {
     cx.editor.transpose_view()
+}
+
+/// Without a count, the width changes by 5 columns and the height by 2 lines.
+fn resize_view(cx: &mut Context, axis: tree::Layout, sign: i32, change: &str) {
+    let default = match axis {
+        tree::Layout::Vertical => 5,
+        tree::Layout::Horizontal => 2,
+    };
+    let amount = cx.count.map_or(default, |count| {
+        i32::try_from(count.get()).unwrap_or(i32::MAX)
+    });
+    if !cx.editor.resize_view(axis, sign * amount) {
+        cx.editor
+            .set_status(format!("This window can't get {change}"));
+    }
+}
+
+fn widen_view(cx: &mut Context) {
+    resize_view(cx, tree::Layout::Vertical, 1, "wider")
+}
+
+fn narrow_view(cx: &mut Context) {
+    resize_view(cx, tree::Layout::Vertical, -1, "narrower")
+}
+
+fn heighten_view(cx: &mut Context) {
+    resize_view(cx, tree::Layout::Horizontal, 1, "taller")
+}
+
+fn shorten_view(cx: &mut Context) {
+    resize_view(cx, tree::Layout::Horizontal, -1, "shorter")
+}
+
+fn reset_view_sizes(cx: &mut Context) {
+    cx.editor.reset_view_sizes()
 }
 
 /// Open a new split in the given direction specified by the action.

@@ -12,7 +12,7 @@ use crate::{
     input::KeyEvent,
     register::Registers,
     theme::{self, Theme},
-    tree::{self, DockKind, Tree},
+    tree::{self, DockKind, DockLayout, Layout, Tree},
     view::Jump,
     Document, DocumentId, View, ViewId,
 };
@@ -339,12 +339,20 @@ impl Default for TerminalPaneConfig {
     }
 }
 
-impl TerminalPaneConfig {
-    fn size(&self) -> u16 {
-        match self.position {
-            TerminalPosition::Bottom | TerminalPosition::Top => self.height,
-            TerminalPosition::Left | TerminalPosition::Right => self.width,
-        }
+/// Where the configuration puts a pane.
+fn dock_layout(config: &Config, kind: DockKind) -> DockLayout {
+    let (files, terminal, agent) = (&config.file_tree, &config.terminal_pane, &config.agent);
+    let (side, width, height) = match kind {
+        // these are never above or below the splits, so they have no height
+        DockKind::FileTree => (files.position.into(), files.width, 0),
+        DockKind::Agent => (agent.position.into(), agent.width, 0),
+        DockKind::Terminal => (terminal.position.into(), terminal.width, terminal.height),
+        DockKind::AgentPrompt => (agent.position.into(), agent.width, agent.prompt_height),
+    };
+    DockLayout {
+        side,
+        width,
+        height,
     }
 }
 
@@ -2161,8 +2169,6 @@ impl Editor {
     }
 
     pub fn switch(&mut self, id: DocumentId, action: Action) {
-        use crate::tree::Layout;
-
         if !self.documents.contains_key(&id) {
             log::error!("cannot switch to document that does not exist (anymore)");
             return;
@@ -2355,9 +2361,8 @@ impl Editor {
             self.remove_pane_document(old.doc);
             view_id
         } else {
-            let config = self.config().file_tree.clone();
-            let side = config.position.into();
-            self.tree.dock(DockKind::FileTree, view, side, config.width)
+            let layout = dock_layout(&self.config(), DockKind::FileTree);
+            self.tree.dock(DockKind::FileTree, view, layout)
         };
         doc_mut!(self, &doc_id).ensure_view_init(view_id);
         self._refresh();
@@ -2377,11 +2382,8 @@ impl Editor {
         let doc_id = self.new_document(doc);
 
         let view = View::new(doc_id, pane_gutters(DockKind::Terminal));
-        let config = self.config().terminal_pane.clone();
-        let side = config.position.into();
-        let view_id = self
-            .tree
-            .dock(DockKind::Terminal, view, side, config.size());
+        let layout = dock_layout(&self.config(), DockKind::Terminal);
+        let view_id = self.tree.dock(DockKind::Terminal, view, layout);
         doc_mut!(self, &doc_id).ensure_view_init(view_id);
         self._refresh();
         (view_id, doc_id)
@@ -2394,17 +2396,11 @@ impl Editor {
         name: String,
         prompt: helix_core::Rope,
     ) -> [(ViewId, DocumentId); 2] {
-        let config = self.config().agent.clone();
-        let layouts = [
-            (DockKind::Agent, name, "\n".into(), config.width),
-            (
-                DockKind::AgentPrompt,
-                "Message".into(),
-                prompt,
-                config.prompt_height,
-            ),
+        let panes = [
+            (DockKind::Agent, name, "\n".into()),
+            (DockKind::AgentPrompt, "Message".into(), prompt),
         ];
-        let panes = layouts.map(|(kind, name, text, size)| {
+        let panes = panes.map(|(kind, name, text)| {
             let mut doc = Document::from(text, None, self.config.clone(), self.syn_loader.clone());
             doc.pane = Some(Pane::new(kind, name));
             doc.line_ending = helix_core::LineEnding::LF;
@@ -2416,7 +2412,8 @@ impl Editor {
             drop(loader);
             let doc_id = self.new_document(doc);
             let view = View::new(doc_id, pane_gutters(kind));
-            let view_id = self.tree.dock(kind, view, config.position.into(), size);
+            let layout = dock_layout(&self.config(), kind);
+            let view_id = self.tree.dock(kind, view, layout);
             doc_mut!(self, &doc_id).ensure_view_init(view_id);
             (view_id, doc_id)
         });
@@ -2614,25 +2611,15 @@ impl Editor {
 
     pub fn resize(&mut self, area: Rect) {
         let config = self.config();
-        let (files, terminal) = (&config.file_tree, &config.terminal_pane);
-        let agent = &config.agent;
-        let is_changed = self.tree.resize(area)
-            | self
-                .tree
-                .set_dock_layout(DockKind::FileTree, files.position.into(), files.width)
-            | self.tree.set_dock_layout(
-                DockKind::Terminal,
-                terminal.position.into(),
-                terminal.size(),
-            )
-            | self
-                .tree
-                .set_dock_layout(DockKind::Agent, agent.position.into(), agent.width)
-            | self.tree.set_dock_layout(
-                DockKind::AgentPrompt,
-                agent.position.into(),
-                agent.prompt_height,
-            );
+        let mut is_changed = self.tree.resize(area);
+        for kind in [
+            DockKind::FileTree,
+            DockKind::Terminal,
+            DockKind::Agent,
+            DockKind::AgentPrompt,
+        ] {
+            is_changed |= self.tree.set_dock_layout(kind, dock_layout(&config, kind));
+        }
         if is_changed {
             self._refresh();
         }
@@ -2683,8 +2670,33 @@ impl Editor {
         }
     }
 
+    /// Swaps the focused split with the one in this direction. A pane beside the splits goes to
+    /// that side of them.
     pub fn swap_split_in_direction(&mut self, direction: tree::Direction) {
-        self.tree.swap_split_in_direction(direction);
+        let Some(kind) = self.tree.dock_kind(self.tree.focus) else {
+            self.tree.swap_split_in_direction(direction);
+            return;
+        };
+        match self.tree.move_dock(kind, direction) {
+            Ok(()) => self._refresh(),
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    /// Makes the focused view wider (`Layout::Vertical`) or taller (`Layout::Horizontal`), or the
+    /// opposite if `amount` is negative. Returns whether there was room for any of it.
+    pub fn resize_view(&mut self, axis: Layout, amount: i32) -> bool {
+        let is_changed = self.tree.resize_focused(axis, amount);
+        if is_changed {
+            self._refresh();
+        }
+        is_changed
+    }
+
+    /// Gives all splits the same size, and the panes beside them the configured one.
+    pub fn reset_view_sizes(&mut self) {
+        self.tree.reset_sizes();
+        self._refresh();
     }
 
     pub fn transpose_view(&mut self) {

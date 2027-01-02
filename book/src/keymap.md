@@ -278,15 +278,31 @@ This layer is similar to Vim keybindings as Kakoune does not support windows.
 | `l`, `Ctrl-l`, `Right` | Move to right split                                  | `jump_view_right` |
 | `q`, `Ctrl-q`          | Close current window                                 | `wclose`          |
 | `o`, `Ctrl-o`          | Only keep the current window, closing all the others | `wonly`           |
-| `H`                    | Swap window to the left                              | `swap_view_left`  |
-| `J`                    | Swap window downwards                                | `swap_view_down`  |
-| `K`                    | Swap window upwards                                  | `swap_view_up`    |
-| `L`                    | Swap window to the right                             | `swap_view_right` |
+| `H`                    | Swap window to the left, or move a [docked pane](#resizing-and-moving-windows) there| `swap_view_left`  |
+| `J`                    | Swap window downwards, or move a docked pane there| `swap_view_down`  |
+| `K`                    | Swap window upwards, or move a docked pane there| `swap_view_up`    |
+| `L`                    | Swap window to the right, or move a docked pane there| `swap_view_right` |
+| `>`                    | Make the window wider by 5 columns, or by the count  | `widen_view`      |
+| `<`                    | Make the window narrower by 5 columns, or by the count | `narrow_view`   |
+| `+`                    | Make the window taller by 2 lines, or by the count   | `heighten_view`   |
+| `-`                    | Make the window shorter by 2 lines, or by the count  | `shorten_view`    |
+| `=`                    | Reset the sizes of all windows                       | `reset_view_sizes`|
+| `r`                    | Resize with `h`, `j`, `k`, `l` or the arrow keys until `Escape` | N/A    |
 | `e`                    | Focus the [file tree](./file-tree.md), opening it if needed | `focus_file_tree` |
 | `T`                    | Type into the [terminal](./terminal.md), opening it if needed | `focus_terminal` |
 | `i`                    | Write a message to the [agent](./agent.md), opening it if needed | `focus_agent` |
 | `ns`, `nCtrl-s`        | New horizontal split with a scratch buffer           | `hsplit_new`      |
 | `nv`, `nCtrl-v`        | New vertical split with a scratch buffer             | `vsplit_new`      |
+
+##### Resizing and moving windows
+
+Splits and the panes docked beside them (the [file tree](./file-tree.md), the [terminal](./terminal.md) and the [agent](./agent.md)) are resized with the same keys. After `Ctrl-w` `r`, `l` makes the focused window wider, `h` narrower, `k` taller and `j` shorter, until you press `Escape`. To change the size by an exact number, type it first: `20` `Ctrl-w` `>` adds 20 columns. The room comes from the windows beside it.
+
+`Ctrl-w` `H`, `J`, `K` and `L` move the focused docked pane to that side of the editor. The terminal can go to all four sides, the file tree and the agent to the left and right.
+
+A docked pane keeps its side and size when it's closed and opened again, until you quit Helix. To keep them for longer, set them in the [configuration](./editor.md). `Ctrl-w` `=` goes back to the sizes in the configuration, and gives all splits the same size.
+
+In the terminal and in the agent's message, go to normal mode first, as insert mode has other uses for `Ctrl-w`.
 
 #### Space mode
 

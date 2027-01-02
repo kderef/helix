@@ -2,7 +2,7 @@
 
 The terminal is a pane below the editor that runs your shell. `Space-t` opens it and types into it, and hides it again. What runs in it goes on while it's hidden. `Ctrl-w` `T` goes back to typing into it from anywhere, and opens it if needed.
 
-Its position, size and shell are set in the [`[editor.terminal-pane]`](./editor.md#editorterminal-pane-section) section.
+Its position, size and shell are set in the [`[editor.terminal-pane]`](./editor.md#editorterminal-pane-section) section. To resize or move it while Helix runs, see [Resizing and moving windows](./keymap.md#resizing-and-moving-windows).
 
 ### Insert mode
 

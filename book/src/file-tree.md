@@ -2,7 +2,7 @@
 
 The file tree is a pane beside the editor that stays open while you edit. `Space-E` opens and focuses it, and closes it again. It shows the workspace, with the cursor on the file of the current buffer if it's in there. `Ctrl-w` `e` focuses the pane, and opens it if needed.
 
-The pane is on the left by default. Its side and width are set in the [`[editor.file-tree]`](./editor.md#editorfile-tree-section) section, and the files it lists in the [`[editor.file-explorer]`](./editor.md#editorfile-explorer-section) section. It's hidden while the terminal is too small for it.
+The pane is on the left by default. Its side and width are set in the [`[editor.file-tree]`](./editor.md#editorfile-tree-section) section, and the files it lists in the [`[editor.file-explorer]`](./editor.md#editorfile-explorer-section) section. It's hidden while the terminal is too small for it. To resize or move it while Helix runs, see [Resizing and moving windows](./keymap.md#resizing-and-moving-windows).
 
 The listing is a buffer, so all movements, selections, multiple cursors, searches, registers, macros and undo work like anywhere else. Only these keys are different in normal and select mode, unless you mapped them to something else:
 
