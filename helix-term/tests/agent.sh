@@ -3,8 +3,9 @@
 #
 # $1: the file that it edits
 # $2: where it writes what it gets
+# $3: the end of the id of its session
 
-session='"sessionId":"s"'
+session='"sessionId":"s'$3'"'
 mode=ask
 
 send() { printf '{"jsonrpc":"2.0",%s}\n' "$1"; }
@@ -23,7 +24,31 @@ while IFS= read -r line; do
     id=${id%%[,\}]*}
     case $line in
     *'"method":"initialize"'*)
-        reply "$id" '{"protocolVersion":1,"agentInfo":{"name":"test","title":"Test agent"}}' ;;
+        reply "$id" '{"protocolVersion":1,"agentInfo":{"name":"test","title":"Test agent"},
+"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}' | tr -d '\n'
+        echo ;;
+    *'"method":"session/list"'*cursor*)
+        reply "$id" '{"sessions":[{"sessionId":"new","cwd":"'"$PWD"'","title":"Fix the\nparser","updatedAt":"2027-01-02T00:00:00Z"}]}' ;;
+    *'"method":"session/list"'*)
+        sessions='{"sessionId":"far","cwd":"/does/not/exist","title":"Elsewhere","updatedAt":"2027-01-03T00:00:00Z"}'
+        sessions=$sessions',{"sessionId":"old","cwd":"'$PWD'","title":"Write docs","updatedAt":"2027-01-01T00:00:00Z"}'
+        sessions=$sessions',{"sessionId":"bad","cwd":"'$PWD'","title":"Broken"}'
+        reply "$id" '{"sessions":['"$sessions"'],"nextCursor":"2"}' ;;
+    *'"method":"session/load"'*'"sessionId":"bad"'*)
+        send '"id":'"$id"',"error":{"code":-32002,"message":"Not found"}' ;;
+    *'"method":"session/load"'*)
+        session=${line#*\"sessionId\":\"}
+        session='"sessionId":"'${session%%\"*}'"'
+        mode=free
+        content='"messageId":"u","content":{"type":"text","text"'
+        update '"user_message_chunk",'"$content"':"[@agent.rs](file://'"$PWD"'/tests/agent.rs)"}'
+        update '"user_message_chunk",'"$content"':" is slow"}'
+        update '"user_message_chunk",'"$content"':"\n<context ref=\"x\">hidden</context>"}'
+        say old 'I see'
+        update '"tool_call","toolCallId":"old","title":"Work","kind":"think","status":"in_progress"'
+        # so that something can be typed before it's there
+        sleep 0.3
+        reply "$id" "$(options)" ;;
     *'"method":"session/new"'*)
         # the message can be sent before this
         sleep 0.1

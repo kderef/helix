@@ -285,8 +285,10 @@ Options for the [agent pane](./agent.md). Changes to `command` and `options` app
 |`position` | The side of the editor that the pane is docked to, `left` or `right` | `right`
 |`width` | Width of the pane in columns, including its border. At least 20 columns are left to the editor | `70`
 |`prompt-height` | Height of the message in lines, including its statusline | `8`
-|`command` | The agent to run and its arguments. It has to speak the Agent Client Protocol | `["claude-agent-acp"]`
-|`options` | Options to set in each new conversation, by the ids that the agent gives them | `{}`
+|`command` | The agent to start with and its arguments. If this stays the same, the agent that was last used in the directory comes first, see `restore`. It has to speak the Agent Client Protocol | `["claude-agent-acp"]`
+|`options` | Options to set in each new conversation with that agent, by the ids that the agent gives them | `{}`
+|`agents` | More agents to [switch to](./agent.md#switching-agents), each with a `command` and `options`. `claude` and `opencode` are there without this | `{}`
+|`restore` | Whether to reopen the agent and thread that were last open in the directory | `true`
 |`enter-sends` | Whether `Enter` sends the message in insert mode. Otherwise it starts a new line | `true`
 
 For example, to let Claude always ask before it changes something, and to choose its model:

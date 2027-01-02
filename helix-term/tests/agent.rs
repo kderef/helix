@@ -16,7 +16,7 @@ use helix_term::{application::Application, commands::MappableCommand};
 use helix_view::{
     current_ref, doc,
     document::Mode,
-    editor::AgentPosition,
+    editor::{AgentPosition, NamedAgentConfig},
     input::parse_macro,
     tree::{Direction, DockKind},
     Document,
@@ -39,6 +39,13 @@ struct Test {
 impl Test {
     /// Opens a file with the lines `one`, `two` and `three`.
     fn new(configure: impl FnOnce(&mut helix_term::config::Config)) -> anyhow::Result<Self> {
+        // what is remembered must not end up with what the user has
+        static DATA: std::sync::Once = std::sync::Once::new();
+        DATA.call_once(|| {
+            let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("agent-data");
+            let _ = std::fs::remove_dir_all(&data);
+            std::env::set_var("XDG_DATA_HOME", data);
+        });
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("file");
         std::fs::write(&file, "one\ntwo\nthree\n")?;
@@ -52,6 +59,8 @@ impl Test {
         config.editor.agent.command.insert(0, "sh".into());
         // the tests wait for this after all keys
         config.editor.idle_timeout = Duration::from_millis(20);
+        // all tests have the same working directory
+        config.editor.agent.restore = false;
         configure(&mut config);
 
         let (keys, input) = tokio::sync::mpsc::unbounded_channel();
@@ -312,7 +321,7 @@ async fn stopping() -> anyhow::Result<()> {
     test.keys("<space>ii<space>iifail<ret>").await;
     test.wait("error", |test| {
         let text = transcript(&test.app).unwrap().text().to_string();
-        text.contains("Authentication required\nRun `claude`")
+        text.contains("Authentication required\nLog in to the agent")
     })
     .await;
     test.keys("crash<ret>").await;
@@ -429,6 +438,16 @@ async fn completion() -> anyhow::Result<()> {
         .await;
     assert!(!test.log().contains("/mode"));
 
+    // the commands of the agent are completed anywhere, but paths stay as they are
+    test.complete("first /comp").await;
+    test.keys("<ret>").await;
+    assert_eq!(test.message(), "first /compact \n");
+    test.complete("<C-j>/").await;
+    test.keys("cmp").await;
+    test.wait("end of completions", |test| !test.has_completion())
+        .await;
+    test.keys("<esc>%c").await;
+
     // it's completed again after something wrong was deleted
     test.complete("see @agent/transcript").await;
     test.keys("xx").await;
@@ -445,6 +464,184 @@ async fn completion() -> anyhow::Result<()> {
     test.keys("/clear<ret>").await;
     test.wait_for_settings("Ask first").await;
     assert_eq!(transcript(&test.app).unwrap().text(), "\n");
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn threads() -> anyhow::Result<()> {
+    let listed = |test: &Test| test.log().matches(r#""method":"session/list""#).count();
+    let mut test = Test::new(|_| ())?;
+    // nothing else has to be open for this
+    test.keys("<space>it").await;
+    assert!(transcript(&test.app).is_none());
+    test.wait("list", |test| listed(test) == 2).await;
+    test.keys("parser").await;
+    // the picker fills up in the background
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("<ret>").await;
+    assert!(test.is_writing());
+
+    // it has to be complete before the message is sent
+    test.keys("more<ret>").await;
+    assert_eq!(test.message(), "more\n");
+    test.wait_for("> @tests/agent.rs is slow\n\nI see\n\n- Work\n\n> more\n\nHello there\n\nBye")
+        .await;
+    assert_eq!(test.message(), "\n");
+    test.wait_for_state("Fix the parser | / for").await;
+    test.wait_for_settings("Free").await;
+    assert!(test
+        .log()
+        .contains(r#""text":"more","type":"text"}],"sessionId":"new""#));
+
+    // picking it again keeps it, the draft stays, and other projects have to exist
+    test.keys("draft/").await;
+    test.keys("<esc>%c/resume<ret>").await;
+    test.wait("list", |test| listed(test) == 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("parser<ret>").await;
+    test.wait_for("Bye").await;
+    for (name, error) in [("Elsewhere", "Unable to go to"), ("Broken", "its pane")] {
+        let count = listed(&test);
+        test.keys("<esc>%cdraft<esc><space>it").await;
+        test.wait("list", |test| listed(test) == count + 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        test.keys(&format!("{name}<ret>")).await;
+        test.wait(error, |test| test.status().contains(error)).await;
+        assert_eq!(test.message(), "draft\n");
+    }
+    test.wait_for("Unable to open “Broken”: Not found").await;
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching() -> anyhow::Result<()> {
+    let mut test = Test::new(|config| {
+        let agent = &mut config.editor.agent;
+        let other = NamedAgentConfig {
+            command: agent.command.clone(),
+            options: [("mode".to_string(), "free".to_string())].into(),
+        };
+        let missing = NamedAgentConfig {
+            command: vec!["/does/not/exist".into()],
+            ..Default::default()
+        };
+        agent.agents = [("other".into(), other), ("missing".into(), missing)].into();
+        // otherwise it would be the same one
+        agent.command.push("first".into());
+    })?;
+    test.keys("<space>iione<ret>").await;
+    test.wait_for("> one\n\nHello there\n\nBye").await;
+    test.wait_for_settings("Ask first").await;
+
+    // the other one starts with its own conversation and options, and the draft stays
+    test.keys("draft<esc><space>is").await;
+    test.keys("other<ret>").await;
+    assert!(test.is_writing());
+    assert_eq!(test.message(), "draft\n");
+    assert_eq!(transcript(&test.app).unwrap().text(), "\n");
+    test.wait_for_settings("Free").await;
+    test.keys("<esc>%ctwo<ret>").await;
+    test.wait_for("> two\n\nHello there\n\nBye").await;
+
+    // the one before is at the top
+    test.keys("<esc><space>is").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("<ret>").await;
+    test.wait_for("> one\n\nHello there\n\nBye").await;
+    test.wait_for_settings("Ask first").await;
+    test.complete("/agent ot").await;
+    test.keys("<ret><ret>").await;
+    test.wait_for("> two\n\nHello there\n\nBye").await;
+    assert_eq!(test.log().matches("session/new").count(), 2);
+
+    // nothing changes if it can't be started or is busy
+    test.keys("/agent missing<ret>").await;
+    assert!(test.status().contains("Unable to start `/does/not/exist`"));
+    test.wait_for("> two\n\nHello there\n\nBye").await;
+    test.keys("<esc>%cwork<ret>").await;
+    test.wait_for("… Work").await;
+    test.keys("<esc><space>is").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("other<ret>").await;
+    test.keys("<space>isclaude<ret>").await;
+    assert!(test.status().contains("still working"));
+    test.wait_for("… Work").await;
+    test.quit().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restoring() -> anyhow::Result<()> {
+    let start = |default: &'static str| {
+        Test::new(move |config| {
+            let agent = &mut config.editor.agent;
+            agent.restore = true;
+            let command = agent.command.clone();
+            for name in ["one", "two"] {
+                let mut command = command.clone();
+                command.push(name.into());
+                if name == default {
+                    agent.command = command.clone();
+                }
+                let config = NamedAgentConfig {
+                    command,
+                    ..Default::default()
+                };
+                agent.agents.insert(name.into(), config);
+            }
+        })
+    };
+    const LOADED: &str = "> @tests/agent.rs is slow\n\nI see\n\n- Work";
+
+    // nothing is remembered yet, so this is the latest one that the agent has for the directory
+    let mut test = start("one")?;
+    test.keys("<space>ii").await;
+    test.wait_for(LOADED).await;
+    test.wait_for_state("Write docs").await;
+    assert!(test.log().contains(r#""sessionId":"old""#));
+    test.keys("<esc><space>in").await;
+    test.wait_for_settings("Ask first").await;
+    test.keys("hi<ret>").await;
+    test.wait_for("> hi\n\nHello there\n\nBye").await;
+    test.keys("/agent two<ret>").await;
+    test.wait_for(LOADED).await;
+    test.keys("<esc><space>in").await;
+    test.wait_for_settings("Ask first").await;
+    test.keys("hey<ret>").await;
+    test.wait_for("> hey\n\nHello there\n\nBye").await;
+
+    // another Helix leaves the thread alone while it's open
+    let mut other = start("one")?;
+    other.keys("<space>ii").await;
+    assert!(other.status().contains("open in another Helix"));
+    other.wait_for_settings("Ask first").await;
+    assert!(!other.log().contains("session/load"));
+    other.quit().await?;
+    test.quit().await?;
+
+    // both agents go on with their threads, starting with the last one
+    let mut test = start("one")?;
+    test.keys("<space>ii").await;
+    test.wait_for(LOADED).await;
+    test.keys("<esc><space>is").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    test.keys("one<ret>").await;
+    test.wait_for(LOADED).await;
+    assert_eq!(test.log().matches("session/load").count(), 2);
+    // until there is a new one
+    test.keys("<esc><space>in").await;
+    test.wait_for_settings("Ask first").await;
+    assert_eq!(transcript(&test.app).unwrap().text(), "\n");
+    test.quit().await?;
+    let mut test = start("one")?;
+    test.keys("<space>ii").await;
+    test.wait_for_settings("Ask first").await;
+    assert!(!test.log().contains("session/load"));
+    test.quit().await?;
+
+    // a change of the configuration comes first
+    let mut test = start("two")?;
+    test.keys("<space>ii").await;
+    test.wait_for(LOADED).await;
     test.quit().await
 }
 

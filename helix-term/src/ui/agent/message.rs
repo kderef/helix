@@ -90,6 +90,44 @@ fn resolve(editor: &Editor, mention: &Mention) -> Option<Value> {
     Some(json!({ "type": "resource", "resource": resource }))
 }
 
+/// Turns the links that the agent makes out of mentions back into what was typed.
+pub fn shorten_mentions(text: &str, directory: &Path) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[@") {
+        let link = &rest[start..];
+        let parts = link.split_once("](file://").and_then(|(name, link)| {
+            let (path, after) = link.split_once(')')?;
+            (!name.contains(['\n', ']'])).then_some((&name[1..], path, after))
+        });
+        let Some((name, path, after)) = parts else {
+            result.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+            continue;
+        };
+        result.push_str(&rest[..start]);
+        let (path, lines) = path
+            .split_once('#')
+            .map_or((path, None), |(path, lines)| (path, Some(lines)));
+        let url = Url::parse(&format!("file://{path}")).ok();
+        let path = url.as_ref().and_then(|url| url.to_file_path().ok());
+        let path = path
+            .as_ref()
+            .and_then(|path| path.strip_prefix(directory).ok());
+        match path {
+            Some(path) => {
+                result += &format!("@{}", path.display());
+                if let Some(lines) = lines {
+                    result += &format!("#{lines}");
+                }
+            }
+            None => result.push_str(name),
+        }
+        rest = after;
+    }
+    result + rest
+}
+
 /// The content of a message, with the files that are mentioned in it.
 pub fn content(editor: &Editor, text: &str) -> Vec<Value> {
     let mut content = Vec::new();
@@ -114,6 +152,18 @@ pub fn content(editor: &Editor, text: &str) -> Vec<Value> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn shortened_mentions() {
+        let shorten = |text| shorten_mentions(text, Path::new("/project"));
+        assert_eq!(
+            shorten("see [@b.rs#L1-2](file:///project/a/b.rs#L1-2), [@c](file:///other/c) now"),
+            "see @a/b.rs#L1-2, @c now"
+        );
+        for text in ["[@a", "[@a](b)", "a [b](file:///c)", "[@a]\n](file:///c)"] {
+            assert_eq!(shorten(text), text);
+        }
+    }
 
     #[test]
     fn finds_mentions() {

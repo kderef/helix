@@ -17,7 +17,7 @@ use nucleo::{
     Matcher,
 };
 
-use super::{protocol::Command, Agent, CLEAR_COMMAND};
+use super::{protocol::Command, Agent, CLEAR_COMMAND, RESUME_COMMAND, SWITCH_COMMAND};
 use crate::{
     handlers::completion::{
         local_completion_transaction, CompletionItem, CompletionItems, CompletionResponse,
@@ -36,6 +36,8 @@ const FILES_AGE: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 enum Query {
     Command(String),
+    /// A command of the agent after other text. The ones of Helix only work at the start.
+    InlineCommand(String),
     /// The value of a setting.
     Value {
         command: String,
@@ -54,11 +56,11 @@ impl Query {
         if let Some(file) = word.strip_prefix('@') {
             return Some(Self::File(file.into()));
         }
-        // commands are only recognized at the start
-        if rest.is_empty() {
-            return word
-                .strip_prefix('/')
-                .map(|name| Self::Command(name.into()));
+        if let Some(name) = word.strip_prefix('/') {
+            return Some(match rest {
+                "" => Self::Command(name.into()),
+                _ => Self::InlineCommand(name.into()),
+            });
         }
         let command = rest.strip_prefix('/')?.trim_end();
         let is_first = !command.is_empty() && !command.contains(char::is_whitespace);
@@ -70,7 +72,10 @@ impl Query {
 
     fn typed(&self) -> &str {
         match self {
-            Self::Command(typed) | Self::File(typed) | Self::Value { value: typed, .. } => typed,
+            Self::Command(typed)
+            | Self::InlineCommand(typed)
+            | Self::File(typed)
+            | Self::Value { value: typed, .. } => typed,
         }
     }
 }
@@ -160,7 +165,11 @@ impl Files {
 }
 
 /// The best matches for what was typed. Items that match equally well stay in their order.
-fn best_matches<T: AsRef<str>>(typed: &str, items: impl IntoIterator<Item = T>) -> Vec<T> {
+fn best_matches<T: AsRef<str>>(
+    typed: &str,
+    kind: AtomKind,
+    items: impl IntoIterator<Item = T>,
+) -> Vec<T> {
     if typed.is_empty() {
         return items.into_iter().take(MAX_ITEMS).collect();
     }
@@ -169,7 +178,7 @@ fn best_matches<T: AsRef<str>>(typed: &str, items: impl IntoIterator<Item = T>) 
         typed,
         CaseMatching::Ignore,
         Normalization::Smart,
-        AtomKind::Fuzzy,
+        kind,
         false,
     );
     let matches = pattern.match_list(items, &mut matcher);
@@ -198,12 +207,15 @@ fn command_item(command: &Command) -> Item {
 }
 
 impl Agent {
+    fn inline_commands(&self) -> Vec<Item> {
+        let commands = self.session.iter().flat_map(|session| &session.commands);
+        commands.map(command_item).collect()
+    }
+
     fn commands(&self) -> Vec<Item> {
-        let Some(session) = &self.session else {
-            return Vec::new();
-        };
-        let mut items: Vec<_> = session
-            .options
+        let session = self.session.as_ref();
+        let options = session.map_or(&[][..], |session| &session.options);
+        let mut items: Vec<_> = options
             .iter()
             .map(|option| {
                 let current = option.current().map_or("unknown", |choice| &choice.name);
@@ -220,7 +232,17 @@ impl Agent {
             kind: "command",
             documentation: Some("Start a new conversation".into()),
         });
-        for command in &session.commands {
+        items.push(Item {
+            text: RESUME_COMMAND.into(),
+            kind: "command",
+            documentation: Some("Search earlier threads and continue one".into()),
+        });
+        items.push(Item {
+            text: SWITCH_COMMAND.into(),
+            kind: "command",
+            documentation: Some("Switch to another agent, or back".into()),
+        });
+        for command in session.map_or(&[][..], |session| &session.commands) {
             if !items.iter().any(|item| item.text == command.name) {
                 items.push(command_item(command));
             }
@@ -228,7 +250,17 @@ impl Agent {
         items
     }
 
-    fn values(&self, command: &str) -> Vec<Item> {
+    fn values(&self, editor: &Editor, command: &str) -> Vec<Item> {
+        if command == SWITCH_COMMAND {
+            let current = self.selected(editor);
+            let agents = editor.config().agent.all_agents().0.into_iter();
+            let items = agents.map(|(name, agent)| Item {
+                kind: if name == current { "current" } else { "value" },
+                documentation: Some(format!("`{}`", agent.command.join(" "))),
+                text: name,
+            });
+            return items.collect();
+        }
         let options = self.session.as_ref().map(|session| &session.options);
         let option = options.and_then(|options| options.iter().find(|option| option.id == command));
         let Some(option) = option else {
@@ -264,7 +296,8 @@ impl Agent {
         let is_in = |items: Vec<Item>, typed: &str| items.iter().any(|item| item.text == typed);
         match self.query(editor) {
             Some(Query::Command(name)) => is_in(self.commands(), &name),
-            Some(Query::Value { command, value }) => is_in(self.values(&command), &value),
+            Some(Query::InlineCommand(name)) => is_in(self.inline_commands(), &name),
+            Some(Query::Value { command, value }) => is_in(self.values(editor, &command), &value),
             Some(Query::File(path)) => !path.is_empty() && Path::new(&path).exists(),
             None => true,
         }
@@ -288,8 +321,9 @@ impl Agent {
         let mut open = Vec::new();
         let items = match &query {
             Query::Command(_) => self.commands(),
+            Query::InlineCommand(_) => self.inline_commands(),
             Query::Value { command, value } => {
-                let values = self.values(command);
+                let values = self.values(editor, command);
                 // nothing is left to complete
                 if values.iter().any(|item| item.text == *value) {
                     return None;
@@ -315,7 +349,7 @@ impl Agent {
                     let all = files.get(&root, &config, &handle).unwrap_or_default();
                     let others = all.iter().filter(|path| !open.contains(path));
                     let paths = open.iter().chain(others).map(String::as_str);
-                    let paths = best_matches(typed, paths).into_iter();
+                    let paths = best_matches(typed, AtomKind::Fuzzy, paths).into_iter();
                     paths
                         .map(|path| Item {
                             text: path.into(),
@@ -328,12 +362,16 @@ impl Agent {
                         })
                         .collect()
                 }
-                _ => best_matches(typed, items),
+                // this may as well be a path like `/tmp`, which Enter must not replace
+                Query::InlineCommand(_) => best_matches(typed, AtomKind::Substring, items),
+                _ => best_matches(typed, AtomKind::Fuzzy, items),
             };
             let items = items.into_iter().map(|item: Item| {
                 let mut new_text = item.text.clone();
                 // directories and values may go on
-                if item.kind == "file" || matches!(query, Query::Command(_)) {
+                if item.kind == "file"
+                    || matches!(query, Query::Command(_) | Query::InlineCommand(_))
+                {
                     new_text.push(' ');
                 }
                 let transaction = local_completion_transaction(
@@ -384,7 +422,11 @@ mod test {
         assert_eq!(parse("/mode "), value("mode", ""));
         assert_eq!(parse("/mode pl"), value("mode", "pl"));
         assert_eq!(parse("/mode plan now"), None);
-        assert_eq!(parse("a /mo"), None);
+        let inline = |name: &str| Some(Query::InlineCommand(name.into()));
+        assert_eq!(parse("a /mo"), inline("mo"));
+        assert_eq!(parse("a\n/"), inline(""));
+        assert_eq!(parse("/review /mo"), inline("mo"));
+        assert_eq!(parse("and/or"), None);
         assert_eq!(parse("a b"), None);
         assert_eq!(parse(""), None);
         assert_eq!(parse("@"), file(""));
@@ -398,6 +440,7 @@ mod test {
     #[test]
     fn matches() {
         let items = ["src/main.rs", "src/ui/menu.rs", "README.md"];
+        let best_matches = |typed, items| super::best_matches(typed, AtomKind::Fuzzy, items);
         assert_eq!(best_matches("", items), items);
         assert_eq!(best_matches("MENU", items), ["src/ui/menu.rs"]);
         assert_eq!(best_matches("s/main", items), ["src/main.rs"]);

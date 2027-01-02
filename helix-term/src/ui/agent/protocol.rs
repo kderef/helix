@@ -26,6 +26,11 @@ pub struct SessionUpdate {
 // the names come from the protocol
 #[allow(clippy::enum_variant_names)]
 pub enum Update {
+    /// Only sent when an earlier conversation is loaded.
+    UserMessageChunk {
+        content: ContentBlock,
+        message_id: Option<String>,
+    },
     AgentMessageChunk {
         content: ContentBlock,
         message_id: Option<String>,
@@ -41,6 +46,9 @@ pub enum Update {
     },
     AvailableCommandsUpdate {
         available_commands: Vec<Command>,
+    },
+    SessionInfoUpdate {
+        title: Option<String>,
     },
     ConfigOptionUpdate {
         config_options: Vec<ConfigOption>,

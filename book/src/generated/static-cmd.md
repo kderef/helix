@@ -114,6 +114,8 @@
 | `agent_options` | Open picker for the agent's mode, model and other options | normal: `` <space>io ``, select: `` <space>io `` |
 | `agent_stop` | Stop what the agent does | normal: `` <space>ic ``, select: `` <space>ic `` |
 | `agent_new_session` | Start a new conversation with the agent | normal: `` <space>in ``, select: `` <space>in `` |
+| `agent_switch` | Switch to another agent, or back | normal: `` <space>is ``, select: `` <space>is `` |
+| `agent_threads` | Search earlier threads with the agent and continue one | normal: `` <space>it ``, select: `` <space>it `` |
 | `code_action` | Perform code action | normal: `` <space>a ``, select: `` <space>a `` |
 | `buffer_picker` | Open buffer picker | normal: `` <space>b ``, select: `` <space>b `` |
 | `jumplist_picker` | Open jumplist picker | normal: `` <space>j ``, select: `` <space>j `` |
